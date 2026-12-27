@@ -1,0 +1,1083 @@
+//! Una sesión de recuperación completa, la misma para la consola y la ventana.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::ntfs::{self, Found, State};
+use crate::validate::{self, Verdict};
+use crate::{BlockSource, FsKind, ImageFile, carve, diagnose, fat, image, rebuild, salvage};
+
+const TICK: Duration = Duration::from_millis(200);
+
+pub enum Event {
+    Progress {
+        label: String,
+        done: u64,
+        total: u64,
+    },
+    Warning(String),
+    File(Item),
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub path: String,
+    pub size: u64,
+    pub state: &'static str,
+    pub note: String,
+    pub sha256: String,
+    /// De dónde sale, para verlo o recuperarlo sin volver a escanear.
+    pub from: Origin,
+}
+
+#[derive(Debug, Clone)]
+pub enum Origin {
+    /// Encontrado por sus metadatos.
+    Entry(Box<Found>),
+    /// Encontrado por su contenido.
+    Raw { offset: u64, len: u64 },
+}
+
+pub struct Options<'a> {
+    /// `None`: solo listar.
+    pub dest: Option<&'a Path>,
+    /// Buscar además por contenido lo que ya no tiene nombre.
+    pub deep: bool,
+    /// Extensiones que interesan, en minúsculas; vacío es todo.
+    pub only: &'a [&'a str],
+}
+
+impl Options<'_> {
+    fn wants(&self, name: &str) -> bool {
+        let ext = name.rsplit_once('.').map(|e| e.1.to_ascii_lowercase());
+        self.only.is_empty() || ext.is_some_and(|x| self.only.contains(&x.as_str()))
+    }
+}
+
+pub fn sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hex(&hash.finalize())),
+            n => hash.update(&buf[..n]),
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Un nombre leído del disco no puede salir de la carpeta ni usar nombres reservados.
+fn safe_name(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s.truncate(s.floor_char_boundary(200));
+    let s = s.trim_end_matches(['.', ' ']);
+    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"));
+    if s.is_empty() || numbered || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) {
+        format!("_{s}")
+    } else {
+        s.into()
+    }
+}
+
+/// Nunca sobrescribe: si el nombre existe, añade un número.
+fn create_new(path: &Path) -> io::Result<(File, PathBuf)> {
+    for n in 0..10_000 {
+        let mut candidate = path.to_path_buf().into_os_string();
+        if n > 0 {
+            candidate.push(format!(".{n}"));
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            other => return other.map(|f| (f, candidate.into())),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Salida de una consulta de PowerShell de solo lectura, una línea por elemento.
+fn powershell(script: &str) -> Vec<String> {
+    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}");
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    // Sin ventana negra parpadeando desde la interfaz.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let out = command.output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Unidades y discos como (ruta que se abre, descripción).
+pub fn sources() -> Vec<(String, String)> {
+    let script = r#"
+Get-Volume | Where-Object DriveLetter | ForEach-Object { "\\.\$($_.DriveLetter):`tUnidad $($_.DriveLetter): $($_.FileSystemLabel) ($($_.FileSystemType), $([math]::Round($_.Size/1GB,1)) GB)" }
+Get-Disk | Sort-Object Number | ForEach-Object { "\\.\PhysicalDrive$($_.Number)`tDisco $($_.Number): $($_.FriendlyName) ($([math]::Round($_.Size/1GB,1)) GB)" }
+"#;
+    powershell(script)
+        .iter()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(a, b)| (a.into(), b.into()))
+        .collect()
+}
+
+fn disk_of(letter: char) -> Option<u32> {
+    let script = format!("(Get-Partition -DriveLetter {letter}).DiskNumber");
+    powershell(&script).first()?.parse().ok()
+}
+
+/// RS-02: no se guarda en la unidad ni en el disco que se están recuperando.
+/// Ante la duda, es inseguro.
+pub fn unsafe_destination(source: &Path, dest: &Path) -> bool {
+    let source = source.to_string_lossy();
+    let Some(device) = source.strip_prefix(r"\\.\") else {
+        return false; // una imagen: nunca se sobrescribe un archivo existente
+    };
+    // El destino puede no existir aún: se resuelve el primer antecesor que exista.
+    let real = std::path::absolute(dest)
+        .ok()
+        .and_then(|d| d.ancestors().find_map(|a| a.canonicalize().ok()));
+    let Some(real) = real else { return true };
+    let real = real.to_string_lossy();
+    let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
+    let mut chars = real.chars();
+    let (Some(letter), Some(':')) = (chars.next(), chars.next()) else {
+        return true;
+    };
+    let letter = letter.to_ascii_uppercase();
+    if let Some(disk) = device.strip_prefix("PhysicalDrive") {
+        return disk
+            .parse()
+            .map_or(true, |n: u32| disk_of(letter).is_none_or(|d| d == n));
+    }
+    let mut device = device.chars();
+    match (device.next(), device.next(), device.next()) {
+        (Some(from), Some(':'), None) => from.to_ascii_uppercase() == letter,
+        _ => true,
+    }
+}
+
+/// Contenido de un `$I` de la papelera: la ruta que tenía el archivo (16 §papelera).
+fn original_path(info: &[u8]) -> Option<String> {
+    let version = u64::from_le_bytes(info.get(..8)?.try_into().ok()?);
+    let text = match version {
+        1 => info.get(24..)?,
+        2 => {
+            let units = u32::from_le_bytes(info.get(24..28)?.try_into().ok()?) as usize;
+            info.get(28..28usize.checked_add(units.checked_mul(2)?)?)?
+        }
+        _ => return None,
+    };
+    let units: Vec<u16> = text
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&u| u16::from_le_bytes(u))
+        .take_while(|&u| u != 0)
+        .collect();
+    let path = String::from_utf16(&units).ok()?;
+    // "C:\carpeta\nombre" → "carpeta/nombre"
+    let rest = path
+        .get(1..3)
+        .filter(|c| *c == ":\\")
+        .and_then(|_| path.get(3..))?;
+    Some(rest.replace('\\', "/"))
+}
+
+/// Devuelve su nombre a lo que pasó por la papelera: `$Rxxxx` tiene un gemelo
+/// `$Ixxxx` con la ruta original.
+fn restore_recycled(img: &mut ImageFile, found: &mut [Found]) {
+    let mut names = Vec::new();
+    for f in found.iter() {
+        let Some((folder, file)) = f.path.rsplit_once('/') else {
+            continue;
+        };
+        let Some(id) = file.strip_prefix("$I") else {
+            continue;
+        };
+        if !folder.contains("$Recycle.Bin") || f.size > 66_000 {
+            continue;
+        }
+        let mut info = Vec::new();
+        if ntfs::extract(img, f, &mut info).is_ok()
+            && let Some(original) = original_path(&info)
+        {
+            names.push((format!("{folder}/$R{id}"), format!("_papelera/{original}")));
+        }
+    }
+    for f in found {
+        for (from, to) in &names {
+            // El archivo, o lo que colgaba de una carpeta borrada entera.
+            if let Some(rest) = f.path.strip_prefix(from.as_str())
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                f.path = format!("{to}{rest}");
+                break;
+            }
+        }
+    }
+}
+
+struct Run<'a> {
+    img: ImageFile,
+    options: Options<'a>,
+    report: &'a mut dyn FnMut(Event),
+    rows: Vec<Item>,
+    /// Contenidos ya entregados, para no repetir lo hallado dos veces.
+    seen: HashSet<String>,
+    failed: usize,
+}
+
+/// Lo escrito de un hallazgo.
+struct Saved {
+    path: PathBuf,
+    /// Nombre sin la marca, para cuando se rearme.
+    good: PathBuf,
+    state: &'static str,
+    note: String,
+    /// Falló la comprobación: candidato a rearmar.
+    broken: bool,
+}
+
+impl Run<'_> {
+    fn emit(&mut self, item: Item) {
+        self.rows.push(item.clone());
+        (self.report)(Event::File(item));
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        (self.report)(Event::Warning(text.into()));
+    }
+
+    fn save(&mut self, f: &Found, dir: &Path) -> io::Result<Saved> {
+        let mut parts: Vec<String> = f.path.split('/').map(safe_name).collect();
+        let mut name = parts.pop().unwrap_or_default();
+        if let Some(stream) = &f.stream {
+            name = format!("{name}__{}", safe_name(stream));
+        }
+        // Una carpeta puede llamarse igual que un archivo ya recuperado.
+        let mut folder = dir.to_path_buf();
+        for part in parts {
+            let mut next = folder.join(&part);
+            while next.is_file() {
+                next.as_mut_os_string().push("_carpeta");
+            }
+            folder = next;
+        }
+        fs::create_dir_all(&folder)?;
+        let (mut file, path) = create_new(&folder.join(name))?;
+        let result =
+            ntfs::extract(&mut self.img, f, &mut file).and_then(|lost| file.flush().map(|()| lost));
+        drop(file);
+        // Que no salgan dos archivos pegados: se relee lo escrito y se mira por dentro.
+        // shortcut: hasta 512 MiB; lo mayor pide validadores incrementales.
+        let verdict = match result {
+            Ok(0) if f.stream.is_none() && f.size <= 512 << 20 => {
+                validate::check(&f.path, &fs::read(&path)?)
+            }
+            _ => Verdict::Unknown,
+        };
+        let (state, mark, note, broken) = match result {
+            Ok(0) if verdict == Verdict::Verified => ("comprobado", "", String::new(), false),
+            Ok(0) if let Verdict::Broken(why) = verdict => ("dañado", ".dañado", why.into(), true),
+            Ok(0) if f.state == State::Doubtful => {
+                let why = "ubicación supuesta o fragmentos contradictorios: revisar";
+                ("dudoso", ".dudoso", why.into(), false)
+            }
+            Ok(0) if f.state == State::Unverified => ("sin comprobar", "", String::new(), false),
+            Ok(0) => ("probable", "", String::new(), false),
+            Ok(lost) => {
+                let why = format!("{lost} bytes ilegibles quedaron a ceros");
+                ("parcial", ".parcial", why, false)
+            }
+            Err(e) => ("incompleto", ".incompleto", e.to_string(), false),
+        };
+        let good = path.clone();
+        let path = if mark.is_empty() {
+            path
+        } else {
+            let mut marked = path.clone().into_os_string();
+            marked.push(mark);
+            // Reservar el nombre antes de renombrar: `rename` reemplaza lo que haya.
+            let (_, marked) = create_new(Path::new(&marked))?;
+            fs::rename(&path, &marked)?;
+            marked
+        };
+        Ok(Saved {
+            path,
+            good,
+            state,
+            note,
+            broken,
+        })
+    }
+
+    fn files(&mut self, found: &[Found], dir: Option<&Path>) {
+        // Primero todo lo directo; lo roto se intenta rearmar cuando ya se sabe
+        // qué clusters pertenecen a archivos comprobados.
+        let mut claimed = Vec::new();
+        let mut broken = Vec::new();
+        for (i, f) in found.iter().enumerate() {
+            if crate::halted() {
+                break;
+            }
+            (self.report)(Event::Progress {
+                label: "Recuperando".into(),
+                done: i as u64 + 1,
+                total: found.len() as u64,
+            });
+            let path = match &f.stream {
+                Some(s) => format!("{}:{s}", f.path),
+                None => f.path.clone(),
+            };
+            let mut item = Item {
+                path,
+                size: f.size,
+                state: match f.state {
+                    State::Probable => "probable",
+                    State::Unverified => "sin comprobar",
+                    State::Doubtful => "dudoso",
+                    State::Overwritten => "sobrescrito",
+                    State::Unsupported => "no soportado",
+                    State::Incomplete => "incompleto",
+                },
+                note: String::new(),
+                sha256: String::new(),
+                from: Origin::Entry(Box::new(f.clone())),
+            };
+            let recoverable = matches!(
+                f.state,
+                State::Probable | State::Unverified | State::Doubtful
+            );
+            let Some(dir) = dir.filter(|_| recoverable) else {
+                self.emit(item);
+                continue;
+            };
+            match self.save(f, dir) {
+                Ok(saved) => {
+                    (item.state, item.note) = (saved.state, saved.note.clone());
+                    item.sha256 = sha256(&saved.path).unwrap_or_default();
+                    if saved.broken {
+                        broken.push((f, saved, item));
+                        continue;
+                    }
+                    if saved.state == "comprobado" {
+                        claimed.extend(f.ranges());
+                    }
+                    // Si ya había salido sin nombre, sobra esa copia nuestra.
+                    if !self.seen.insert(item.sha256.clone()) {
+                        self.drop_unnamed(dir, &item.sha256);
+                    }
+                    self.emit(item);
+                }
+                Err(e) => {
+                    item.note = e.to_string();
+                    self.failed += 1;
+                    self.emit(item);
+                }
+            }
+        }
+        // Cada archivo rearmado libera pistas para los demás: repetir mientras avance.
+        loop {
+            let before = broken.len();
+            broken.retain_mut(|(f, saved, item)| {
+                let Some(bytes) = rebuild::rebuild(&mut self.img, f, &claimed) else {
+                    return true;
+                };
+                // Solo se reemplaza nuestra propia salida.
+                let done = create_new(&saved.good).and_then(|(mut file, path)| {
+                    file.write_all(&bytes)?;
+                    fs::remove_file(&saved.path)?;
+                    Ok(path)
+                });
+                let Ok(path) = done else { return true };
+                item.state = "comprobado";
+                item.note = "rearmado de sus trozos".into();
+                item.sha256 = sha256(&path).unwrap_or_default();
+                claimed.extend(f.ranges());
+                self.seen.insert(item.sha256.clone());
+                self.emit(item.clone());
+                false
+            });
+            if broken.len() == before {
+                break;
+            }
+        }
+        for (_, _, item) in broken {
+            self.failed += 1;
+            self.emit(item);
+        }
+    }
+
+    fn drop_unnamed(&mut self, dir: &Path, hash: &str) {
+        self.rows.retain(|r| {
+            let unnamed = r.sha256 == hash && r.path.starts_with("_por_contenido/");
+            if unnamed {
+                let _ = fs::remove_file(dir.join(&r.path));
+            }
+            !unnamed
+        });
+    }
+
+    fn carve(&mut self, start: u64, size: u64, skip: &[(u64, u64)], dir: Option<&Path>) {
+        let dir = dir.map(|d| d.join("_por_contenido"));
+        let seen = &mut self.seen;
+        let rows = &mut self.rows;
+        let options = &self.options;
+        // Progreso y hallazgos salen en vivo por el mismo canal.
+        let report = RefCell::new(&mut *self.report);
+        let mut shown = Instant::now();
+        let result = carve::carve(
+            &mut self.img,
+            start,
+            size,
+            skip,
+            &mut |done, total| {
+                if done == total || shown.elapsed() >= TICK {
+                    shown = Instant::now();
+                    (report.borrow_mut())(Event::Progress {
+                        label: "Buscando por contenido".into(),
+                        done,
+                        total,
+                    });
+                }
+            },
+            &mut |c, src| {
+                if !options.wants(&format!("a.{}", c.ext)) {
+                    return Ok(());
+                }
+                let name = format!("{:012X}.{}", c.offset, c.ext);
+                let mut hash = c
+                    .data
+                    .as_ref()
+                    .map_or(String::new(), |d| hex(&Sha256::digest(d)));
+                if !hash.is_empty() && !seen.insert(hash.clone()) {
+                    return Ok(());
+                }
+                let mut lost = 0;
+                if let Some(dir) = &dir {
+                    fs::create_dir_all(dir)?;
+                    let (mut file, _) = create_new(&dir.join(&name))?;
+                    match &c.data {
+                        Some(data) => file.write_all(data)?,
+                        None => (hash, lost) = copy_out(src, c.offset, c.len, &mut file)?,
+                    }
+                }
+                let item = Item {
+                    path: format!("_por_contenido/{name}"),
+                    size: c.len,
+                    state: match c.verdict {
+                        _ if lost > 0 => "parcial",
+                        Verdict::Verified => "comprobado",
+                        _ => "probable",
+                    },
+                    note: "encontrado por su contenido, sin nombre".into(),
+                    sha256: hash,
+                    from: Origin::Raw {
+                        offset: c.offset,
+                        len: c.len,
+                    },
+                };
+                rows.push(item.clone());
+                (report.borrow_mut())(Event::File(item));
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            self.warn(format!("Búsqueda por contenido interrumpida: {e}"));
+            self.failed += 1;
+        }
+    }
+
+    fn volumes(&mut self) -> io::Result<()> {
+        let layout = diagnose(&mut self.img)?;
+        let dest = self.options.dest;
+        let mut usable = Vec::new();
+        let mut locked = false;
+        for v in layout.volumes {
+            let why = match v.fs {
+                fs if fs.supported() => {
+                    usable.push(v);
+                    continue;
+                }
+                FsKind::BitLocker => "BitLocker: desbloquéalo en Windows y elige la unidad",
+                FsKind::Luks => "cifrado LUKS: hay que abrirlo antes",
+                FsKind::Lvm => "miembro de LVM: todavía no se sabe ensamblar",
+                FsKind::Raid => "miembro de un RAID de Linux: todavía no se sabe ensamblar",
+                FsKind::Refs => "ReFS: todavía no soportado",
+                FsKind::Ext => "ext2/3/4: todavía no soportado",
+                _ => continue,
+            };
+            locked = true;
+            self.warn(format!("Volumen en {}: {why}.", v.offset));
+        }
+        if usable.is_empty() {
+            if locked || !self.options.deep {
+                return Err(io::Error::other("no hay volúmenes NTFS, exFAT o FAT"));
+            }
+            self.warn("No se reconoce el sistema de archivos: se busca solo por contenido.");
+            let len = self.img.len();
+            self.carve(0, len, &[], dest);
+            return Ok(());
+        }
+        let many = usable.len() > 1;
+        let deep = self.options.deep;
+        for (n, v) in usable.iter().enumerate() {
+            let dir = dest.map(|d| match many {
+                true => d.join(format!("volumen{}", n + 1)),
+                false => d.into(),
+            });
+            // Primero lo que está a mano; el recorrido entero, solo si se pidió.
+            let mut done = HashSet::new();
+            // 0: tabla vigente. 1: su zona (solo NTFS). 2: el volumen entero.
+            let ntfs = v.fs == FsKind::Ntfs;
+            let passes: &[u8] = match (deep, ntfs) {
+                (false, _) => &[0],
+                (true, false) => &[0, 2],
+                (true, true) => &[0, 1, 2],
+            };
+            let carve_after = passes[passes.len() - 2.min(passes.len())];
+            for &pass in passes {
+                if crate::halted() {
+                    break;
+                }
+                let full = pass == 2;
+                let reader = match (ntfs, pass) {
+                    (true, 0) => ntfs::quick,
+                    (true, 1) => ntfs::nearby,
+                    (true, _) => ntfs::scan,
+                    (false, 0) => fat::quick,
+                    (false, _) => fat::scan,
+                };
+                let what = match pass {
+                    0 => "Leyendo la tabla de archivos",
+                    1 => "Buscando la tabla anterior",
+                    _ => "Búsqueda profunda",
+                };
+                let report = &mut *self.report;
+                let mut shown = Instant::now();
+                report(Event::Progress {
+                    label: format!("{what}, volumen {}", n + 1),
+                    done: 0,
+                    total: v.size,
+                });
+                let scan = reader(&mut self.img, v.offset, v.size, &mut |read, total| {
+                    if read == total || shown.elapsed() >= TICK {
+                        shown = Instant::now();
+                        report(Event::Progress {
+                            label: format!("{what}, volumen {}", n + 1),
+                            done: read,
+                            total,
+                        });
+                    }
+                });
+                // Un volumen que falla no impide procesar los demás.
+                let mut scan = match scan {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.warn(format!("Volumen {}: {e}", n + 1));
+                        self.failed += 1;
+                        if deep && pass == carve_after {
+                            self.carve(v.offset, v.size, &[], dir.as_deref());
+                        }
+                        continue;
+                    }
+                };
+                if scan.unreadable > 0 {
+                    self.warn(format!(
+                        "{} bytes ilegibles; puede faltar algún archivo.",
+                        scan.unreadable
+                    ));
+                    self.failed += 1;
+                }
+                if scan.mft_unknown && pass != 1 {
+                    self.warn(if full {
+                        "No se localizó la tabla de archivos; la lista puede incluir archivos no borrados."
+                    } else {
+                        "No se pudo leer la tabla de archivos: hace falta la búsqueda profunda."
+                    });
+                }
+                if let Some(c) = scan.other_cluster.filter(|_| full) {
+                    self.warn(format!(
+                        "Los restos usaban clusters de {c} bytes, distintos del actual. Su contenido saldrá mal."
+                    ));
+                    self.failed += 1;
+                }
+                restore_recycled(&mut self.img, &mut scan.found);
+                // La profunda vuelve a ver lo de la rápida: no se entrega dos veces.
+                let wanted: Vec<Found> = scan
+                    .found
+                    .iter()
+                    .filter(|f| self.options.wants(&f.path))
+                    .filter(|f| done.insert((f.path.clone(), f.stream.clone(), f.size, f.ranges())))
+                    .cloned()
+                    .collect();
+                self.files(&wanted, dir.as_deref());
+                // Por contenido antes que el recorrido: esto va saliendo en vivo.
+                if deep && pass == carve_after {
+                    let mut skip = scan.allocated;
+                    let trusted = scan.found.iter().filter(|f| f.state == State::Probable);
+                    skip.extend(trusted.flat_map(Found::ranges));
+                    self.carve(v.offset, v.size, &skip, dir.as_deref());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// RF-12: lo recuperado, con su estado y su huella.
+    fn write_report(&self, dest: &Path) -> io::Result<()> {
+        fs::create_dir_all(dest)?;
+        let (mut file, _) = create_new(&dest.join("blueless-reporte.csv"))?;
+        // Un nombre que empiece por = no debe convertirse en fórmula al abrirlo.
+        let quote = |s: &str| {
+            let formula = s.starts_with(['=', '+', '-', '@']);
+            let s = s.replace('"', "\"\"");
+            format!("\"{}{s}\"", if formula { "'" } else { "" })
+        };
+        writeln!(file, "\u{FEFF}archivo,bytes,estado,nota,sha256")?;
+        for r in &self.rows {
+            writeln!(
+                file,
+                "{},{},{},{},{}",
+                quote(&r.path),
+                r.size,
+                r.state,
+                quote(&r.note),
+                r.sha256
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Copia un tramo grande sin cargarlo entero. Devuelve huella y bytes ilegibles.
+fn copy_out(
+    src: &mut dyn BlockSource,
+    at: u64,
+    len: u64,
+    out: &mut dyn Write,
+) -> io::Result<(String, u64)> {
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut bad = Vec::new();
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(buf.len() as u64) as usize;
+        buf[..n].fill(0);
+        salvage(src, at + done, &mut buf[..n], &mut bad);
+        out.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+        done += n as u64;
+    }
+    Ok((hex(&hash.finalize()), bad.iter().map(|b| b.1).sum()))
+}
+
+/// Tramos que necesita una copia de "solo datos en uso".
+fn used_ranges(img: &mut ImageFile) -> io::Result<Vec<(u64, u64)>> {
+    let len = img.len();
+    let layout = diagnose(img)?;
+    // Tablas de particiones: principio del disco y copia GPT del final.
+    let first = layout.volumes.iter().map(|v| v.offset).min().unwrap_or(len);
+    let tail = len.saturating_sub(1 << 20);
+    let mut out = vec![(0, first.min(1 << 20)), (tail, len - tail)];
+    for v in layout.volumes {
+        let used = match v.fs {
+            FsKind::Ntfs => ntfs::in_use(img, v.offset, v.size),
+            FsKind::ExFat | FsKind::Fat => fat::in_use(img, v.offset, v.size),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        };
+        // Lo que no se sabe leer se copia entero.
+        out.extend(used.unwrap_or_else(|_| vec![(v.offset, v.size)]));
+    }
+    out.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (at, n) in out {
+        let end = at.saturating_add(n).min(len);
+        match merged.last_mut() {
+            Some((from, size)) if at <= *from + *size => {
+                *size = (*size).max(end.saturating_sub(*from))
+            }
+            _ if end > at => merged.push((at, end - at)),
+            _ => {}
+        }
+    }
+    Ok(merged)
+}
+
+/// Copia el origen a una imagen con su mapa; si ambos existen, continúa.
+/// Con `used_only` solo copia lo ocupado: **lo borrado queda fuera**.
+/// Devuelve los bytes ilegibles y la huella de la imagen.
+pub fn make_image(
+    source: &Path,
+    dest: &Path,
+    used_only: bool,
+    progress: &mut dyn FnMut(&str, u64, u64),
+) -> io::Result<(u64, String)> {
+    if unsafe_destination(source, dest) {
+        return Err(io::Error::other(
+            "destino inseguro: está en lo que se está copiando",
+        ));
+    }
+    let mut src = ImageFile::open(source)?;
+    let total = src.len();
+    let mut map = dest.as_os_str().to_owned();
+    map.push(".map");
+    let map = Path::new(&map);
+    let resume = !used_only && dest.exists() && map.exists();
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(!resume)
+        .open(dest)?;
+    // Lo que falta por leer según el mapa; en una copia de solo datos, lo demás
+    // queda marcado como no leído para que nunca pase por ceros reales.
+    let mut skipped: Vec<image::Range> = Vec::new();
+    let todo = if resume {
+        if out.metadata()?.len() != total {
+            return Err(io::Error::other(
+                "esa imagen es de otro origen: el tamaño no coincide",
+            ));
+        }
+        image::unread(&fs::read_to_string(map)?)
+    } else {
+        // El mapa existe desde el principio: una copia cortada no pasa por completa.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(map)?
+            .write_all(image::mapfile(total, &[(0, total, b'?')]).as_bytes())?;
+        if used_only {
+            // Disperso: lo que no se copia no ocupa sitio en NTFS.
+            #[cfg(windows)]
+            if !Command::new("fsutil")
+                .args(["sparse", "setflag"])
+                .arg(dest)
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                progress("Aviso: este destino no admite archivos dispersos", 0, total);
+            }
+            let used = used_ranges(&mut src)?;
+            let mut at = 0;
+            for &(from, n) in used.iter().chain(&[(total, 0)]) {
+                if from > at {
+                    skipped.push((at, from - at, b'?'));
+                }
+                at = from + n;
+            }
+            used
+        } else {
+            vec![(0, total)]
+        }
+    };
+    out.set_len(total)?;
+    let data = out.try_clone()?;
+    let mut draft = map.as_os_str().to_owned();
+    draft.push(".tmp");
+    let bad = image::copy(&mut src, &mut out, &todo, &mut |phase, done, left| {
+        progress(phase, done, total);
+        // Primero los datos, después el mapa que dice que están.
+        data.sync_data()?;
+        let mut all = [left, &skipped[..]].concat();
+        all.sort_unstable();
+        fs::write(&draft, image::mapfile(total, &all))?;
+        fs::rename(&draft, map)
+    })?;
+    let lost = bad.iter().map(|b| b.1).sum();
+    Ok((lost, sha256(dest)?))
+}
+
+/// Devuelve cuántos elementos quedaron incompletos o dañados.
+pub fn recover(
+    source: &Path,
+    options: Options<'_>,
+    report: &mut dyn FnMut(Event),
+) -> io::Result<usize> {
+    if options.dest.is_some_and(|d| unsafe_destination(source, d)) {
+        return Err(io::Error::other(
+            "destino inseguro: está en lo que se está recuperando",
+        ));
+    }
+    let mut run = Run {
+        img: ImageFile::open(source)?,
+        options,
+        report,
+        rows: Vec::new(),
+        seen: HashSet::new(),
+        failed: 0,
+    };
+    run.volumes()?;
+    if let Some(dest) = run.options.dest {
+        run.write_report(dest)?;
+    }
+    Ok(run.failed)
+}
+
+/// Hasta `cap` bytes del contenido, para mirarlo antes de recuperarlo.
+pub fn preview(img: &mut ImageFile, item: &Item, cap: usize) -> io::Result<Vec<u8>> {
+    /// Deja de escribir al llenarse.
+    struct Head(Vec<u8>, usize);
+    impl Write for Head {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let room = self.1 - self.0.len();
+            if room == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            let n = room.min(data.len());
+            self.0.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut head = Head(Vec::new(), cap);
+    match export(img, item, &mut head) {
+        Err(e) if e.kind() != io::ErrorKind::WriteZero => Err(e),
+        _ => Ok(head.0),
+    }
+}
+
+/// Escribe el contenido de un hallazgo, sin cargarlo entero.
+pub fn export(img: &mut ImageFile, item: &Item, out: &mut dyn Write) -> io::Result<()> {
+    match &item.from {
+        Origin::Raw { offset, len } => copy_out(img, *offset, *len, out).map(|_| ()),
+        Origin::Entry(f) => ntfs::extract(img, f, out).map(|_| ()),
+    }
+}
+
+/// Guarda lo elegido de un escaneo anterior. Devuelve cuántos tuvieron problemas.
+pub fn restore(
+    source: &Path,
+    items: &[Item],
+    dest: &Path,
+    report: &mut dyn FnMut(Event),
+) -> io::Result<usize> {
+    if unsafe_destination(source, dest) {
+        return Err(io::Error::other(
+            "destino inseguro: está en lo que se está recuperando",
+        ));
+    }
+    let mut run = Run {
+        img: ImageFile::open(source)?,
+        options: Options {
+            dest: Some(dest),
+            deep: false,
+            only: &[],
+        },
+        report,
+        rows: Vec::new(),
+        seen: HashSet::new(),
+        failed: 0,
+    };
+    let found: Vec<Found> = items
+        .iter()
+        .filter_map(|i| match &i.from {
+            Origin::Entry(f) => Some((**f).clone()),
+            Origin::Raw { .. } => None,
+        })
+        .collect();
+    run.files(&found, Some(dest));
+    let folder = dest.join("_por_contenido");
+    for (n, item) in items.iter().enumerate() {
+        let Origin::Raw { offset, len } = item.from else {
+            continue;
+        };
+        if crate::halted() {
+            break;
+        }
+        (run.report)(Event::Progress {
+            label: "Recuperando".into(),
+            done: n as u64 + 1,
+            total: items.len() as u64,
+        });
+        let name = item.path.rsplit('/').next().unwrap_or_default();
+        let mut item = item.clone();
+        let saved = fs::create_dir_all(&folder)
+            .and_then(|()| create_new(&folder.join(safe_name(name))))
+            .and_then(|(mut file, _)| copy_out(&mut run.img, offset, len, &mut file));
+        match saved {
+            Ok((hash, lost)) => {
+                item.sha256 = hash;
+                if lost > 0 {
+                    item.state = "parcial";
+                    item.note = format!("{lost} bytes ilegibles quedaron a ceros");
+                    run.failed += 1;
+                }
+            }
+            Err(e) => {
+                item.state = "incompleto";
+                item.note = e.to_string();
+                run.failed += 1;
+            }
+        }
+        run.emit(item);
+    }
+    run.write_report(dest)?;
+    Ok(run.failed)
+}
+
+/// Texto legible de un documento, para la vista previa.
+pub fn text_of(name: &str, data: &[u8]) -> Option<String> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let raw = match ext.as_str() {
+        "txt" | "csv" | "log" | "md" | "json" | "xml" | "html" | "ini" => {
+            let head = &data[..data.len().min(8000)];
+            return Some(String::from_utf8_lossy(head).into_owned());
+        }
+        "docx" => member(data, "word/document.xml")?,
+        "xlsx" => member(data, "xl/sharedStrings.xml")?,
+        "pptx" => member(data, "ppt/slides/slide1.xml")?,
+        _ => return None,
+    };
+    // Sin etiquetas; cada párrafo o celda, en su línea.
+    let mut out = String::new();
+    for piece in String::from_utf8_lossy(&raw).split('<') {
+        let (tag, text) = piece.split_once('>').unwrap_or(("", piece));
+        if (tag == "/w:p" || tag == "/si" || tag == "/a:p") && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(text);
+        if out.len() > 8000 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Un archivo de dentro de un ZIP, según su directorio central.
+fn member(d: &[u8], wanted: &str) -> Option<Vec<u8>> {
+    let le16 = |at: usize| Some(u16::from_le_bytes(d.get(at..at + 2)?.try_into().ok()?) as usize);
+    let le32 = |at: usize| Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize);
+    let end = d.windows(4).rposition(|w| w == b"PK\x05\x06")?;
+    let mut at = le32(end + 16)?;
+    for _ in 0..le16(end + 10)? {
+        let name = le16(at + 28)?;
+        if d.get(at + 46..at + 46 + name)? == wanted.as_bytes() {
+            let local = le32(at + 42)?;
+            let start = local + 30 + le16(local + 26)? + le16(local + 28)?;
+            let body = d.get(start..start.checked_add(le32(at + 20)?)?)?;
+            return match le16(at + 10)? {
+                0 => Some(body.to_vec()),
+                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, 8 << 20).ok(),
+                _ => None,
+            };
+        }
+        at += 46 + name + le16(at + 30)? + le16(at + 32)?;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_bin_info_gives_the_original_path() {
+        let mut info = 2u64.to_le_bytes().to_vec();
+        info.extend([0; 16]);
+        let path: Vec<u16> = "C:\\Fotos\\a.jpg\0".encode_utf16().collect();
+        info.extend((path.len() as u32).to_le_bytes());
+        info.extend(path.iter().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(original_path(&info).as_deref(), Some("Fotos/a.jpg"));
+        assert_eq!(original_path(&info[..20]), None);
+    }
+
+    /// De punta a punta: imagen FAT16 con un borrado, recuperar y clonar.
+    #[test]
+    fn a_whole_session_on_a_small_image() {
+        let dir = std::env::temp_dir().join(format!("blueless-sesion-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let doc = crate::validate::tests::zip_of(&[b'w'; 1800]);
+        let mut img = crate::fat::tests::fat16(&[(b"A       ZIP", 10, doc.len() as u32)]).0;
+        let at = (1 + 16 + 1 + 8) * 512;
+        img[at..at + doc.len()].copy_from_slice(&doc);
+        let source = dir.join("disco.img");
+        fs::write(&source, &img).unwrap();
+
+        let out = dir.join("salida");
+        let options = Options {
+            dest: Some(&out),
+            deep: true,
+            only: &[],
+        };
+        let mut names = Vec::new();
+        let failed = recover(&source, options, &mut |e| {
+            if let Event::File(f) = e {
+                names.push((f.path, f.state));
+            }
+        })
+        .unwrap();
+        assert_eq!((failed, names), (0, vec![("_.ZIP".into(), "comprobado")]));
+        assert_eq!(fs::read(out.join("_.ZIP")).unwrap(), doc);
+        assert!(out.join("blueless-reporte.csv").exists());
+
+        let copy = dir.join("copia.img");
+        let (lost, hash) = make_image(&source, &copy, false, &mut |_, _, _| {}).unwrap();
+        assert_eq!((lost, hash), (0, sha256(&source).unwrap()));
+        // Solo datos: lo borrado no viaja.
+        let used = dir.join("usado.img");
+        make_image(&source, &used, true, &mut |_, _, _| {}).unwrap();
+        assert_ne!(sha256(&used).unwrap(), sha256(&source).unwrap());
+        assert_eq!(fs::read(&source).unwrap(), img);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_from_disk_are_harmless() {
+        for (raw, safe) in [
+            ("..", "_"),
+            ("a/b\\c:d", "a_b_c_d"),
+            ("con.txt", "_con.txt"),
+            ("LPT1", "_LPT1"),
+            ("fin. ", "fin"),
+            ("ñandú.jpg", "ñandú.jpg"),
+        ] {
+            assert_eq!(safe_name(raw), safe);
+        }
+    }
+
+    #[test]
+    fn never_saves_on_the_source_drive() {
+        let here = std::env::current_dir().unwrap();
+        let letter = here.to_string_lossy().chars().next().unwrap();
+        let source = PathBuf::from(format!(r"\\.\{letter}:"));
+        let windows = cfg!(windows);
+        assert!(unsafe_destination(&source, Path::new("salida")));
+        assert!(!unsafe_destination(
+            Path::new("disco.img"),
+            Path::new("salida")
+        ));
+        assert!(!windows || unsafe_destination(Path::new(r"\\.\raro"), Path::new("salida")));
+    }
+}

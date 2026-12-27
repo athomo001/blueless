@@ -1,0 +1,61 @@
+# Cada subida de código a `main` publica una versión nueva. Si solo cambia
+# documentación, no. El número sale solo: mayor.menor de Cargo.toml y el parche
+# siguiente a la última etiqueta. Para saltar de serie, se cambia en Cargo.toml.
+name: publicar
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/FUNDING.yml"
+  workflow_dispatch:
+
+# De una en una: dos subidas seguidas no pueden tomar el mismo número.
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    needs: pruebas
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Número de versión
+        shell: pwsh
+        run: |
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+)\.(\d+)\.(\d+)"') { throw 'Cargo.toml sin versión' }
+          $serie = "$($Matches[1]).$($Matches[2])"
+          $primero = [int]$Matches[3]
+          $usados = git ls-remote --tags --refs origin "v$serie.*" | ForEach-Object { if ($_ -match "/v$([regex]::Escape($serie))\.(\d+)$") { [int]$Matches[1] } }
+          if ($LASTEXITCODE -ne 0) { throw 'no se pudieron leer las etiquetas' }
+          $parche = if ($usados) { ($usados | Measure-Object -Maximum).Maximum + 1 } else { $primero }
+          $v = "$serie.$parche"
+          (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$v`"" | Set-Content Cargo.toml
+          "VERSION=$v" >> $env:GITHUB_ENV
+      # Solo actualiza en Cargo.lock los paquetes propios, que cambiaron de número.
+      - run: cargo update --workspace
+      - run: cargo build --release --locked
+      - run: choco install innosetup -y --no-progress
+      - name: Instalador y zip
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" installer\blueless.iss
+          if ($LASTEXITCODE -ne 0) { throw 'falló el instalador' }
+          Compress-Archive -Path target\release\blueless*.exe, README.md, LICENSE-* -DestinationPath "dist\blueless-$env:VERSION-portable.zip"
+          Get-ChildItem dist | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content dist\SHA256.txt
+      - name: Publicar
+        shell: pwsh
+        run: gh release create "v$env:VERSION" (Get-ChildItem dist).FullName --target $env:GITHUB_SHA --title "Blueless $env:VERSION" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,28 @@
+# Las pruebas corren en máquinas desechables de GitHub, no en el equipo de nadie.
+name: pruebas
+# En `main` las llama «publicar», que no publica nada si fallan.
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+  workflow_call:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: python3 pruebas/dftt_ntfs.py
+      - run: sudo apt-get install -y dosfstools exfatprogs
+      - run: python3 pruebas/fat_real.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked

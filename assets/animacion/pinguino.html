@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blueless — prototipo de escaneo</title>
+<style>
+  :root{--fondo:#10151f;--panel:#1a2130;--texto:#eef2f8;--suave:#9aa7bd;--azul:#0552ff;--cian:#1ccbfa;--ambar:#f5a63c;--linea:#181f2e}
+  body{margin:0;background:var(--fondo);color:var(--texto);font:16px/1.4 "Segoe UI",system-ui,sans-serif}
+  main{max-width:960px;margin:auto;padding:24px}
+  h1{font-size:1.3rem;margin:0 0 4px} p{margin:0;color:var(--suave)}
+  svg{display:block;width:100%;background:var(--panel);border-radius:12px;margin:16px 0}
+  progress{width:100%;height:10px;accent-color:var(--azul)}
+  dl{display:flex;gap:32px;margin:12px 0} dt{color:var(--suave);font-size:.85rem} dd{margin:0;font-size:1.5rem;font-variant-numeric:tabular-nums}
+  button{font:inherit;color:var(--texto);background:var(--azul);border:0;border-radius:8px;padding:8px 20px;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+  <h1>Revisando tu disco</h1>
+  <p id="estado" role="status">Buscando…</p>
+  <svg viewBox="0 0 900 340" aria-hidden="true">
+    <g id="mapa"></g>
+    <g id="suelo"></g>
+    <g id="pinguino" stroke="#181f2e" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+      <!-- pata lejana, detrás del cuerpo -->
+      <g id="pataL"><path d="M-5-16 L5-16 L6-8 L24 0 Q17 4 13 0 Q8 5 3 0 Q-3 5 -10 0 L-6-8 Z" fill="#6b7a94"/></g>
+      <g id="torso">
+        <g id="aletaL"><path d="M-22-78 Q-48-62 -52-36 Q-36-42 -20-58 Z" fill="#222938"/></g>
+        <path d="M-34-22 Q-48-62 -28-94 Q-6-108 24-94 Q42-60 32-24 Q18-6 -4-7 Q-24-8 -34-22Z" fill="#2b3244"/>
+        <path d="M-16-18 Q-24-52 -2-76 Q20-84 32-62 Q40-34 26-18 Q6-7 -16-18Z" fill="#fff" stroke="none"/>
+        <path d="M-20-44 Q4-34 36-50 L35-36 Q6-20 -21-30Z" fill="#0552ff" stroke="none"/>
+        <g id="cabeza">
+          <path d="M-30-92 Q-36-140 6-146 Q40-146 42-112 Q44-90 22-80 Q-8-70 -30-92Z" fill="#2b3244"/>
+          <path d="M-8-146 l8-10 2 9 10-6 -3 9" fill="#2b3244"/>
+          <path d="M6-138 Q36-132 38-108" fill="none" stroke="#1ccbfa" stroke-width="4"/>
+          <ellipse cx="14" cy="-116" rx="15" ry="19" fill="#fff" stroke="none"/>
+          <g id="ojo"><ellipse cx="18" cy="-114" rx="7" ry="9" fill="#181f2e" stroke="none"/><circle cx="20" cy="-118" r="2.8" fill="#fff" stroke="none"/></g>
+          <path id="ceja" d="M6-132 L26-134" fill="none"/>
+          <path id="pico2" d="M34-104 Q52-100 58-92 Q44-90 32-94Z" fill="#f5c04f"/>
+          <path d="M32-112 Q56-112 68-94 Q50-100 33-99Z" fill="#46516a"/>
+        </g>
+        <!-- aleta cercana con la lupa: gira desde el hombro -->
+        <g id="brazo">
+          <path d="M26 0 L40 24" stroke="#181f2e" stroke-width="13" fill="none"/><path d="M26 0 L40 24" stroke="#3b5788" stroke-width="7" fill="none"/>
+          <circle cx="50" cy="42" r="22" fill="#bfeaff" fill-opacity=".35" stroke="#181f2e" stroke-width="10"/>
+          <circle cx="50" cy="42" r="22" fill="none" stroke="#c4ccd8" stroke-width="5"/>
+          <path d="M37 36 Q40 27 49 25" fill="none" stroke="#fff" stroke-width="4"/>
+          <path d="M-4-6 Q22-10 34 8 Q36 20 24 18 Q4 12 -6 4Z" fill="#2b3244"/>
+        </g>
+      </g>
+      <g id="pataC"><path d="M-5-16 L5-16 L6-8 L24 0 Q17 4 13 0 Q8 5 3 0 Q-3 5 -10 0 L-6-8 Z" fill="#8593ad"/></g>
+    </g>
+    <g id="hallazgo" opacity="0"><path d="M-13-17 h18 l8 8 v26 h-26Z" fill="#eef2f8" stroke="#181f2e" stroke-width="3"/><path d="M-7 1 h14 M-7 8 h14" stroke="#0552ff" stroke-width="3"/></g>
+  </svg>
+  <progress id="barra" max="100" value="0" aria-label="Progreso del escaneo"></progress>
+  <dl>
+    <div><dt>Encontrados</dt><dd id="nEnc">0</dd></div>
+    <div><dt>Zonas vacías</dt><dd id="nVac">0</dd></div>
+    <div><dt>Sectores dañados</dt><dd id="nMal">0</dd></div>
+  </dl>
+  <button id="pausa" type="button">Pausar</button>
+  <p><small>Simulación: los datos de esta pantalla son inventados.</small></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const NS = 'http://www.w3.org/2000/svg';
+const COLOR = {sin:'#2a3448', enc:'#1ccbfa', vac:'#465266', mal:'#f5a63c'};
+const SUELO = 290, N = 30, ANCHO = 900 / N;
+const APOYO = 0.6, PASO = 30, CICLO = 0.8;           // fracción en el suelo, zancada (px), segundos
+const VEL = PASO / (APOYO * CICLO);                  // así la pata apoyada no patina
+
+function celda(padre, x, y, w, h) {
+  const r = document.createElementNS(NS, 'rect');
+  Object.entries({x, y, width: w, height: h, rx: 4, fill: COLOR.sin}).forEach(([k, v]) => r.setAttribute(k, v));
+  return padre.appendChild(r);
+}
+const suelo = Array.from({length: N}, (_, i) => celda($('suelo'), i * ANCHO + 2, SUELO + 4, ANCHO - 4, 26));
+const mapa = Array.from({length: N * 3}, (_, i) => celda($('mapa'), (i % N) * ANCHO + 2, 14 + Math.floor(i / N) * 22, ANCHO - 4, 18));
+
+let x = 90, dir = 1, fase = 0, t = 0, estado = 'andar', enEstado = 0, meta = 2, sector = 0, resultado = 'vac';
+const cuenta = {enc: 0, vac: 0, mal: 0};
+let semilla = 7;
+const azar = () => (semilla = (semilla * 16807) % 2147483647) / 2147483647;
+const suave = u => u * u * (3 - 2 * u);
+const mezcla = (a, b, u) => a + (b - a) * u;
+
+function pata(p, caminando) {
+  if (!caminando) return {x: 0, y: 0, g: 0};
+  if (p < APOYO) return {x: PASO / 2 - PASO * (p / APOYO), y: 0, g: 0};
+  const u = (p - APOYO) / (1 - APOYO);
+  return {x: mezcla(-PASO / 2, PASO / 2, u), y: -11 * Math.sin(Math.PI * u), g: 18 * Math.sin(Math.PI * 2 * u)};
+}
+
+function cambiar(nuevo) { estado = nuevo; enEstado = 0; }
+
+function avanzar(dt) {
+  t += dt; enEstado += dt;
+  if (estado === 'andar') {
+    fase = (fase + dt / CICLO) % 1;
+    x += dir * VEL * dt;
+    if ((x > 830 && dir > 0) || (x < 70 && dir < 0)) dir = -dir;
+    if (enEstado > meta) cambiar('mirar');
+  } else if (estado === 'mirar' && enEstado > 1.8) {
+    const r = azar();
+    resultado = r < 0.45 ? 'enc' : r < 0.9 ? 'vac' : 'mal';
+    cuenta[resultado]++;
+    suelo[Math.max(0, Math.min(N - 1, Math.floor((x + dir * 55) / ANCHO)))].setAttribute('fill', COLOR[resultado]);
+    for (let i = 0; i < 4 && sector < mapa.length; i++) mapa[sector++].setAttribute('fill', COLOR[i ? (azar() < 0.4 ? 'enc' : 'vac') : resultado]);
+    cambiar('reaccion');
+  } else if (estado === 'reaccion' && enEstado > 0.9) {
+    meta = 1.2 + azar() * 2;
+    if (sector >= mapa.length) cambiar('fin'); else cambiar('andar');
+  }
+}
+
+function dibujar() {
+  const andando = estado === 'andar';
+  const w = fase * Math.PI * 2;
+  // 0 = de pie, 1 = agachado mirando
+  const k = estado === 'mirar' ? suave(Math.min(1, enEstado / 0.45, (1.8 - enEstado) / 0.3)) : 0;
+  const reac = estado === 'reaccion' ? enEstado / 0.9 : null;
+  const salto = reac !== null && resultado === 'enc' || estado === 'fin' ? Math.abs(Math.sin(t * 9)) * (estado === 'fin' ? 8 : 16) : 0;
+  const balanceo = andando ? 6 * Math.sin(w) : 0;                 // vaivén hacia la pata de apoyo
+  const rebote = andando ? -3 * Math.abs(Math.cos(w)) : 0;
+  const respira = andando ? 0 : Math.sin(t * 2.4) * 0.8;
+
+  $('pinguino').setAttribute('transform', `translate(${x} ${SUELO - salto}) scale(${dir} 1)`);
+  $('torso').setAttribute('transform', `translate(0 ${rebote + respira - 8}) rotate(${balanceo + 20 * k} 0 -12)`);
+  $('cabeza').setAttribute('transform', `rotate(${(andando ? -0.5 * balanceo : 0) + 16 * k + (k ? 3 * Math.sin(t * 5) : 0)} 4 -88)`);
+  $('brazo').setAttribute('transform', `translate(14 -68) rotate(${-14 + (andando ? 9 * Math.sin(w + 0.6) : 0) + 34 * k + (k ? 8 * Math.sin(t * 4) : 0)})`);
+  $('aletaL').setAttribute('transform', `rotate(${(andando ? -12 * Math.sin(w) : 0) + salto * 3} -20 -72)`);
+  for (const [id, p, base] of [['pataC', fase, 6], ['pataL', (fase + 0.5) % 1, -10]]) {
+    const q = pata(p, andando);
+    $(id).setAttribute('transform', `translate(${base + q.x} ${q.y}) rotate(${q.g})`);
+  }
+  const parpadeo = t % 3.7 < 0.13 || (reac !== null && resultado === 'enc');
+  $('ojo').setAttribute('transform', parpadeo ? 'translate(0 -114) scale(1 .12) translate(0 114)' : '');
+  $('ceja').setAttribute('transform', reac !== null && resultado === 'mal' ? 'rotate(16 16 -133)' : '');
+  $('pico2').setAttribute('transform', salto ? 'rotate(14 34 -102)' : '');
+
+  const h = $('hallazgo');
+  const muestra = reac !== null && resultado === 'enc';
+  h.setAttribute('opacity', muestra ? Math.min(1, (1 - reac) * 3) : 0);
+  if (muestra) h.setAttribute('transform', `translate(${x + dir * 70} ${SUELO - 30 - 70 * suave(reac)})`);
+
+  $('barra').value = Math.round(100 * sector / mapa.length);
+  $('nEnc').textContent = cuenta.enc; $('nVac').textContent = cuenta.vac; $('nMal').textContent = cuenta.mal;
+  const texto = {andar: 'Buscando…', mirar: 'Revisando un sector…', fin: 'Listo. Revisa lo encontrado.',
+    reaccion: {enc: '¡Aquí hay un archivo!', vac: 'Zona vacía.', mal: 'Sector dañado: lo salto y sigo.'}[resultado]}[estado];
+  if ($('estado').textContent !== texto) $('estado').textContent = texto;
+}
+
+const quieto = matchMedia('(prefers-reduced-motion: reduce)');
+let corriendo = true, antes = null;
+$('pausa').onclick = () => { corriendo = !corriendo; $('pausa').textContent = corriendo ? 'Pausar' : 'Seguir'; };
+function cuadro(ms) {
+  if (antes !== null && corriendo) avanzar(Math.min(0.05, (ms - antes) / 1000));
+  antes = ms;
+  dibujar();
+  // Con movimiento reducido se muestran progreso y texto, sin animar al personaje.
+  if (quieto.matches) for (const id of ['torso', 'cabeza', 'aletaL', 'ojo']) $(id).removeAttribute('transform');
+  if (quieto.matches) $('pinguino').setAttribute('transform', `translate(450 ${SUELO})`);
+  requestAnimationFrame(cuadro);
+}
+// ?t=segundos adelanta la simulación (para capturas y revisión)
+for (let i = 0, n = 60 * Number(new URLSearchParams(location.search).get('t') || 0); i < n; i++) avanzar(1 / 60);
+requestAnimationFrame(cuadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+target/
+dist/
+*.img
+*.dd
+*.vhd
+*.vhdx
+# Imágenes de disco, sus mapas e informes: llevan datos de quien recupera.
+*.e01
+*.img.map
+*.dd.map
+blueless-reporte.csv
+# Claves y ajustes locales.
+*.key
+.env
+.claude/
+.vscode/
+__pycache__/
+Thumbs.db
+desktop.ini

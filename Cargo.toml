@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/core", "crates/cli", "crates/disk", "crates/gui"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+# Un desbordamiento con datos hostiles debe fallar, no seguir con un valor falso.
+overflow-checks = true

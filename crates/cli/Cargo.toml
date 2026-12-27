@@ -1,0 +1,15 @@
+[package]
+name = "blueless-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blueless"
+path = "src/main.rs"
+
+[dependencies]
+blueless-core = { path = "../core" }
+
+[lints]
+workspace = true

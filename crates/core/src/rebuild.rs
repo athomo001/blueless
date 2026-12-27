@@ -1,0 +1,107 @@
+//! Rearma un archivo partido (*bifragment gap carving*, Garfinkel 2007), apartando
+//! antes los clusters que ya se sabe que son de otro. Solo acepta un resultado que
+//! confirmen las sumas de control del propio formato.
+
+use crate::ntfs::{Data, Found};
+use crate::validate::{Verdict, audio, check};
+use crate::{BlockSource, salvage};
+
+const MAX_FILE: u64 = 64 << 20;
+const MAX_GAP: u64 = 8192; // clusters; los huecos habituales llegan hasta aquí
+const MAX_WINDOW: u64 = 256 << 20;
+const BUDGET: u64 = 4 << 30; // bytes comprobados antes de rendirse
+
+/// Marca de final que permite descartar huecos sin probarlos.
+fn ending(name: &str) -> Option<(usize, &'static [u8])> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some((12, b"\0\0\0\0IEND\xAE\x42\x60\x82")),
+        // shortcut: ZIP sin comentario final, que es lo normal en Office.
+        "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "jar" | "apk" | "epub" => {
+            Some((22, b"PK\x05\x06"))
+        }
+        _ => None,
+    }
+}
+
+/// `claimed`: tramos (posición, longitud) de archivos ya comprobados. Sus clusters
+/// no pueden ser de este, y cada uno que se aparta acerca los trozos que sí lo son.
+pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> Option<Vec<u8>> {
+    let (back, mark) = ending(&f.path)?;
+    let Data::Runs(runs) = &f.data else {
+        return None;
+    };
+    let first = runs.first()?.0?;
+    let g = f.geometry;
+    let need = f.size.div_ceil(g.cluster);
+    if f.unit > 0 || f.size > MAX_FILE || need < 2 || f.size < back as u64 {
+        return None;
+    }
+    let from = first.checked_mul(g.cluster)?;
+    let len = ((need + MAX_GAP) * g.cluster)
+        .min(MAX_WINDOW)
+        .min(g.size.checked_sub(from)?);
+    let mut window = vec![0; len as usize];
+    salvage(src, g.start + from, &mut window, &mut Vec::new());
+
+    let cluster = g.cluster as usize;
+    let taken = |at: u64| claimed.iter().any(|&(s, n)| at >= s && at - s < n);
+    let free: Vec<&[u8]> = window
+        .chunks(cluster)
+        .enumerate()
+        // El primero es suyo por definición: es donde apunta su entrada.
+        .filter(|&(i, _)| i == 0 || !taken(g.start + from + i as u64 * g.cluster))
+        .map(|(_, c)| c)
+        .collect();
+    let mut spent = 0;
+    if let Some(file) = join(&free.concat(), f, cluster, back, mark, &mut spent) {
+        return Some(file);
+    }
+    // Entrelazado con música: se apartan los clusters que son audio.
+    let quiet: Vec<&[u8]> = free
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| i == 0 || !audio(c))
+        .map(|(_, c)| *c)
+        .collect();
+    if quiet.len() == free.len() {
+        return None;
+    }
+    join(&quiet.concat(), f, cluster, back, mark, &mut spent)
+}
+
+/// Prueba a leer `window` seguido y saltando un hueco de cada tamaño.
+fn join(
+    window: &[u8],
+    f: &Found,
+    cluster: usize,
+    back: usize,
+    mark: &[u8],
+    spent: &mut u64,
+) -> Option<Vec<u8>> {
+    let size = f.size as usize;
+    let need = size.div_ceil(cluster);
+    let mut file = vec![0; size];
+    for gap in 0.. {
+        let shift = gap * cluster;
+        let tail = window.get(size - back + shift..size + shift)?;
+        if !tail.starts_with(mark) {
+            continue;
+        }
+        // Punto de corte: cuántos clusters pertenecen al primer trozo.
+        let cuts = if gap == 0 { 1 } else { need - 1 };
+        for i in (1..=cuts).rev() {
+            let cut = i * cluster;
+            file[..cut].copy_from_slice(&window[..cut]);
+            file[cut..].copy_from_slice(&window[cut + shift..size + shift]);
+            if check(&f.path, &file) == Verdict::Verified {
+                return Some(file);
+            }
+            *spent += f.size;
+            if *spent > BUDGET {
+                return None;
+            }
+        }
+    }
+    None
+}

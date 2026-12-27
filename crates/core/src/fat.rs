@@ -811,6 +811,7 @@ pub(crate) mod tests {
             img[at..at + 2].copy_from_slice(&v.to_le_bytes());
         }
         (img[13], img[16]) = (1, 1);
+        img[54..62].copy_from_slice(b"FAT16   ");
         for (i, (name, cluster, size)) in files.iter().enumerate() {
             let e = 17 * 512 + i * 32;
             img[e..e + 11].copy_from_slice(*name);

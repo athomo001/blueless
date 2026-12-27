@@ -3,7 +3,7 @@
 //! confirmen las sumas de control del propio formato.
 
 use crate::ntfs::{Data, Found};
-use crate::validate::{Verdict, audio, check};
+use crate::validate::{Verdict, audio, check, frame};
 use crate::{BlockSource, salvage};
 
 const MAX_FILE: u64 = 64 << 20;
@@ -57,11 +57,20 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     if let Some(file) = join(&free.concat(), f, cluster, back, mark, &mut spent) {
         return Some(file);
     }
-    // Entrelazado con música: se apartan los clusters que son audio.
+    // Entrelazado con música: se apartan los clusters que son audio. En un cluster
+    // pequeño puede caber una sola cabecera: vale si es igual a las de los seguros.
+    let kinds: Vec<u32> = free
+        .iter()
+        .filter(|c| audio(c))
+        .flat_map(|c| (0..c.len()).filter_map(|i| Some(frame(c, i)?.1)))
+        .collect();
+    let song = |c: &[u8]| {
+        audio(c) || (0..c.len()).any(|i| frame(c, i).is_some_and(|f| kinds.contains(&f.1)))
+    };
     let quiet: Vec<&[u8]> = free
         .iter()
         .enumerate()
-        .filter(|&(i, c)| i == 0 || !audio(c))
+        .filter(|&(i, c)| i == 0 || !song(c))
         .map(|(_, c)| *c)
         .collect();
     if quiet.len() == free.len() {

@@ -196,7 +196,7 @@ fn jpeg(d: &[u8]) -> Verdict {
 }
 
 /// Largo de una trama MPEG audio y los bits que no cambian dentro de una canción.
-fn frame(d: &[u8], at: usize) -> Option<(usize, u32)> {
+pub(crate) fn frame(d: &[u8], at: usize) -> Option<(usize, u32)> {
     let h = be32(d, at)? as u32;
     let (version, layer) = (h >> 19 & 3, h >> 17 & 3);
     let (rate, sample) = (h >> 12 & 15, h >> 10 & 3);

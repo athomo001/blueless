@@ -4,11 +4,34 @@
 
 <h1 align="center">Blueless</h1>
 
+<p align="center"><b>Español</b> · <a href="README.en.md">English</a></p>
+
 <p align="center">Recuperador de archivos borrados, libre y gratuito, para Windows.<br>
 Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 
+<p align="center">
+  <a href="https://github.com/athomo001/blueless/releases/latest"><img src="https://img.shields.io/github/v/release/athomo001/blueless?label=versi%C3%B3n&color=0552ff" alt="Última versión"></a>
+  <a href="https://github.com/athomo001/blueless/actions/workflows/release.yml"><img src="https://github.com/athomo001/blueless/actions/workflows/release.yml/badge.svg" alt="Estado de la publicación"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 y 11">
+  <a href="#licencia"><img src="https://img.shields.io/badge/licencia-MIT%20o%20Apache--2.0-blue" alt="Licencia MIT o Apache 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white" alt="Hecho con Rust"></a>
+  <a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/interfaz-egui-1f6feb" alt="Interfaz hecha con egui"></a>
+  <a href="https://github.com/linebender/resvg"><img src="https://img.shields.io/badge/mascota-SVG%20%2B%20resvg-ffb13b?logo=svg&logoColor=white" alt="Mascota en SVG dibujada con resvg"></a>
+  <a href="https://github.com/LaurenzV/hayro"><img src="https://img.shields.io/badge/PDF-hayro-b31b1b" alt="Vista de PDF con hayro"></a>
+  <a href="https://jrsoftware.org/isinfo.php"><img src="https://img.shields.io/badge/instalador-Inno%20Setup-264b99" alt="Instalador con Inno Setup"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sponsors/athomo001"><img src="https://img.shields.io/badge/%E2%99%A5%20Patrocinar-GitHub%20Sponsors-d62f86?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Patrocinar en GitHub Sponsors"></a>
+</p>
+
 > [!WARNING]
 > **Versión inicial (0.0.1), poco probada en discos reales.** No la uses como única esperanza para datos que no puedes perder. Recupera siempre a **otro disco**.
+
+**Plataforma:** por ahora, solo Windows 10 y 11. Una versión para Linux se verá más adelante.
 
 ## Qué hace
 
@@ -82,11 +105,41 @@ Las sumas de control (Office moderno, ZIP, PNG) dan certeza. En MP3, JPEG, PDF y
 
 ## Límites conocidos
 
-- No recupera de ext2/3/4, APFS, HFS+, ReFS, RAID ni LVM: los detecta y avisa. BitLocker, solo desbloqueado.
 - Por contenido solo salen archivos guardados en un único tramo.
 - En SSD con TRIM, lo borrado normalmente ya no existe.
-- No guarda la sesión: al cerrar la ventana se pierden los resultados.
-- No conserva las fechas originales y solo está en español.
+- BitLocker, solo desbloqueado.
+
+## Lo que falta
+
+Nada de esto está hecho todavía.
+
+**Uso**
+
+- Guardar y reabrir la sesión: hoy, al cerrar la ventana se pierden los resultados.
+- Comprobar que en el disco de destino hay espacio libre suficiente.
+- Conservar las fechas originales.
+- Interfaz en inglés.
+- Miniaturas de vídeo y vista previa de `.doc` y `.xls` antiguos.
+
+**Recuperación**
+
+- ext2/3/4, APFS, HFS+, ReFS, RAID y LVM: hoy se detectan y se avisa.
+- Rearmar archivos partidos en varios trozos; hoy solo algunos casos de dos.
+- Separar varias generaciones de formatos anteriores y deducir su geometría.
+- Recuperar desde copias de sombra de Windows.
+- Búsqueda profunda más rápida: hoy lee el disco dos veces.
+
+**Discos dañados**
+
+- En el clonado, recortar y raspar las zonas malas y dejar las lentas para el final.
+
+**Calidad y distribución**
+
+- Pruebas en discos realmente dañados, volúmenes creados desde Windows y archivos de cámaras y móviles.
+- *Fuzzing* de los lectores de disco.
+- Comparación pública con los casos de NIST.
+- Firma del instalador y de los ejecutables.
+- Versión para Linux (a futuro).
 
 ## Borrar discos
 

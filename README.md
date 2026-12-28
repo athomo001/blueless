@@ -37,7 +37,7 @@ Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 ## Qué hace
 
 - **Recupera de NTFS, exFAT, FAT12/16/32 y ext2/3/4**, con sus carpetas y nombres (en ext, cuando el journal todavía los guarda). En NTFS también los archivos comprimidos, y devuelve su nombre a lo que pasó por la papelera.
-- **Busca por contenido** lo que ya no tiene nombre, por ejemplo tras un formateo: fotos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documentos (PDF, Word, Excel y PowerPoint antiguos y nuevos, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), vídeo (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z y bases SQLite. Vídeos, 7z y SQLite pueden pasar de 64 MiB; el resto no.
+- **Busca por contenido** lo que ya no tiene nombre, por ejemplo tras un formateo: fotos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documentos (PDF, Word, Excel y PowerPoint antiguos y nuevos, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), vídeo (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z y bases SQLite. Vídeos, 7z y SQLite pueden pasar de 64 MiB; el resto no. Si el archivo guarda dentro su título (PDF, Office, OpenDocument, MP3) o la fecha de la foto (JPEG), sale con ese nombre.
 - **Rearma** Office, ZIP y PNG partidos o entremezclados con música, solo si las sumas de control lo confirman.
 - **Revisa cada archivo por dentro** para que no salgan dos pegados, y deja un informe con estado y SHA-256.
 - **Clona discos a imagen**, reanudable y con SHA-256: completa (forense) o solo los datos en uso.

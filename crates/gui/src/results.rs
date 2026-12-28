@@ -115,7 +115,8 @@ struct Viewer {
 fn look_at(img: &mut ImageFile, item: &Item, large: bool) -> Seen {
     let ext = extension(&item.path);
     let picture = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "bmp");
-    if !(picture || large) || (picture && item.size > PICTURE as u64) {
+    // En la cuadrícula: imágenes y la primera página de los PDF.
+    if !(picture || large || ext == "pdf") || (picture && item.size > PICTURE as u64) {
         return Seen::Nothing;
     }
     let Ok(data) = session::preview(img, item, PICTURE) else {
@@ -206,7 +207,19 @@ impl Viewer {
         std::thread::spawn(move || {
             // Abrir un dispositivo cuesta: una sola vez para todas las vistas.
             let mut img = None;
-            for (index, large, item) in asked {
+            // Lo último pedido va primero: es lo que se está mirando ahora.
+            let mut queue = Vec::new();
+            loop {
+                if queue.is_empty() {
+                    match asked.recv() {
+                        Ok(next) => queue.push(next),
+                        Err(_) => break,
+                    }
+                }
+                queue.extend(asked.try_iter());
+                let Some((index, large, item)) = queue.pop() else {
+                    continue;
+                };
                 if img.is_none() {
                     img = ImageFile::open(&source).ok();
                 }
@@ -668,8 +681,8 @@ impl Tree<'_> {
                 ui.add_space(14.0 * (path.len() - 1) as f32);
                 let arrow = match (kid.kids.is_empty(), expanded) {
                     (true, _) => " ",
-                    (_, true) => "⏷",
-                    _ => "⏵",
+                    (_, true) => "▼",
+                    _ => "►",
                 };
                 let button = egui::Button::new(arrow)
                     .frame(false)

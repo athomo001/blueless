@@ -8,6 +8,53 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::{BlockSource, salvage, u16le, u32le, u64le};
 
 const CHUNK: usize = 1 << 20;
+const INDEX_BLOCK: usize = 4096;
+
+/// Carpetas vistas en los índices: (registro, secuencia) → padre, secuencia del
+/// padre y nombre. `None` si dos entradas se contradicen.
+// shortcut: un índice del formato nuevo puede coincidir en número y secuencia con
+// una carpeta vieja; separar generaciones cuando se deduzca la geometría anterior.
+type Folders = HashMap<(u64, u16), Option<(u64, u16, String)>>;
+
+/// Lee un bloque `INDX`, también el hueco donde quedan las entradas borradas. De ahí
+/// salen los nombres de carpetas cuyo registro ya se sobrescribió.
+fn index_folders(mut block: Vec<u8>, out: &mut Folders) {
+    if !fixup(&mut block) {
+        return;
+    }
+    // Las entradas van alineadas a 8, desde la cabecera del nodo hasta el final.
+    for at in (40..block.len().saturating_sub(16 + 68)).step_by(8) {
+        let entry = &block[at..];
+        let len = usize::from(u16le(entry, 8));
+        let key = usize::from(u16le(entry, 10));
+        let name = &entry[16..];
+        let chars = usize::from(name[64]);
+        let space = name[65];
+        // 2 es el nombre corto de DOS. El bit 28 marca que es una carpeta.
+        if chars == 0
+            || key != 66 + 2 * chars
+            || len < 16 + key
+            || len % 8 != 0
+            || !matches!(space, 0 | 1 | 3)
+            || u32le(name, 56) & 0x1000_0000 == 0
+        {
+            continue;
+        }
+        let Some(text) = name.get(66..66 + 2 * chars) else {
+            continue;
+        };
+        let (own, parent) = (u64le(entry, 0), u64le(name, 0));
+        let low = 0xFFFF_FFFF_FFFF;
+        let found = (parent & low, (parent >> 48) as u16, utf16(text));
+        out.entry((own & low, (own >> 48) as u16))
+            .and_modify(|old| {
+                if old.as_ref() != Some(&found) {
+                    *old = None;
+                }
+            })
+            .or_insert_with(|| Some(found.clone()));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
@@ -306,11 +353,12 @@ fn scan_records(
     src: &mut dyn BlockSource,
     g: &Geometry,
     ranges: &[(u64, u64)],
+    folders: &mut Folders,
     progress: &mut dyn FnMut(u64, u64),
 ) -> (Vec<Record>, u64) {
     let mut out = Vec::new();
     let mut unreadable = 0;
-    let mut buf = vec![0; CHUNK + g.record];
+    let mut buf = vec![0; CHUNK + g.record.max(INDEX_BLOCK)];
     let total: u64 = ranges.iter().map(|r| r.1).sum();
     let mut done = 0;
     for &(from, len) in ranges {
@@ -329,6 +377,9 @@ fn scan_records(
             for at in (0..take.min(CHUNK)).step_by(512) {
                 if at + g.record <= take && &chunk[at..at + 4] == b"FILE" {
                     out.extend(parse(chunk[at..at + g.record].to_vec(), pos + at as u64));
+                }
+                if at + INDEX_BLOCK <= take && &chunk[at..at + 4] == b"INDX" {
+                    index_folders(chunk[at..at + INDEX_BLOCK].to_vec(), folders);
                 }
             }
             done += (stop - pos).min(CHUNK as u64);
@@ -369,7 +420,7 @@ fn current_mft(
         if next.is_empty() {
             break;
         }
-        let (more, lost) = scan_records(src, g, &next, progress);
+        let (more, lost) = scan_records(src, g, &next, &mut Folders::new(), progress);
         // El primer registro suelto ya viene dentro del primer tramo.
         if read.is_empty() {
             records.clear();
@@ -498,27 +549,38 @@ fn mft_runs(records: &[Record], zero: usize) -> Vec<Run> {
     parts.iter().flat_map(|p| p.1.iter().copied()).collect()
 }
 
-fn path_of(records: &[Record], by_number: &HashMap<u64, Vec<usize>>, i: usize) -> String {
-    let mut parts = Vec::new();
-    let mut seen = HashSet::new();
-    let mut at = i;
-    while let Some((parent, seq, name, _)) = &records[at].name {
-        parts.push(name.clone());
-        if *parent == 5 {
-            break;
-        }
+fn path_of(
+    records: &[Record],
+    by_number: &HashMap<u64, Vec<usize>>,
+    folders: &Folders,
+    i: usize,
+) -> String {
+    let Some((parent, seq, name, _)) = &records[i].name else {
+        return String::new();
+    };
+    let (mut parent, mut seq) = (*parent, *seq);
+    let mut parts = vec![name.clone()];
+    let mut seen = HashSet::from([records[i].number]);
+    while parent != 5 {
         // La secuencia sube al borrar, así que un padre borrado tiene seq + 1.
-        let next = by_number.get(parent).and_then(|c| {
-            c.iter().copied().find(|&p| {
-                let r = &records[p];
+        let record = by_number.get(&parent).and_then(|c| {
+            c.iter().map(|&p| &records[p]).find(|r| {
                 // El padre debe ser de la misma generación que el hijo.
-                r.current == records[at].current
+                r.current == records[i].current
                     && r.flags & 2 != 0
-                    && (r.seq == *seq || (r.flags & 1 == 0 && r.seq == seq.wrapping_add(1)))
+                    && (r.seq == seq || (r.flags & 1 == 0 && r.seq == seq.wrapping_add(1)))
             })
         });
-        match next.filter(|&n| seen.insert(n) && parts.len() < 128) {
-            Some(n) => at = n,
+        let next = record
+            .and_then(|r| r.name.as_ref())
+            .map(|(p, s, n, _)| (*p, *s, n.clone()))
+            // Sin su registro, el índice de la carpeta de arriba aún puede nombrarla.
+            .or_else(|| folders.get(&(parent, seq)).cloned().flatten());
+        match next.filter(|_| seen.insert(parent) && parts.len() < 128) {
+            Some((up, up_seq, name)) => {
+                parts.push(name);
+                (parent, seq) = (up, up_seq);
+            }
             None => {
                 parts.push(format!("_huerfanos_{parent}"));
                 break;
@@ -679,13 +741,15 @@ fn scan_with(
             "no es un volumen NTFS legible",
         ));
     };
+    let mut folders = Folders::new();
     let (mut records, unreadable) = match pass {
         Pass::Quick => current_mft(src, &g, progress),
         Pass::Nearby => {
             let from = g.mft.min(g.size);
-            scan_records(src, &g, &[(from, NEARBY.min(g.size - from))], progress)
+            let zone = [(from, NEARBY.min(g.size - from))];
+            scan_records(src, &g, &zone, &mut folders, progress)
         }
-        Pass::Full => scan_records(src, &g, &[(0, g.size)], progress),
+        Pass::Full => scan_records(src, &g, &[(0, g.size)], &mut folders, progress),
     };
     let mft_unknown = !mark_current(&g, &mut records);
     let (used, complete_bitmap) = bitmap(src, &g, &records);
@@ -735,7 +799,7 @@ fn scan_with(
         // Orden estable: ante dos fragmentos iguales gana el del registro base.
         attrs.sort_by(|a, b| (&a.stream, a.start_vcn).cmp(&(&b.stream, b.start_vcn)));
         let wof = attrs.iter().any(|a| a.stream == "WofCompressedData");
-        let path = path_of(&records, &by_number, i);
+        let path = path_of(&records, &by_number, &folders, i);
         for group in attrs.chunk_by(|a, b| a.stream == b.stream) {
             let first = group[0];
             let (data, complete, conflict) = assemble(group, g.cluster);
@@ -993,6 +1057,43 @@ mod tests {
         all.extend_from_slice(attrs);
         img[65536..66560].copy_from_slice(&record(40, &all));
         Mem(img, Vec::new())
+    }
+
+    #[test]
+    fn a_folder_without_record_is_named_by_the_index() {
+        let mut name = vec![0; 66];
+        name[0] = 30; // dentro de la carpeta 30, cuyo registro no existe
+        name[6] = 1;
+        name[64] = 5;
+        name.extend("x.bin".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut img = volume_with(&[]);
+        let file = record(40, &[resident(0x30, &name), resident(0x80, b"hola")]);
+        img.0[65536..66560].copy_from_slice(&file);
+        let path = |img: &[u8]| {
+            let mut src = Mem(img.to_vec(), Vec::new());
+            let len = src.len();
+            scan(&mut src, 0, len, &mut |_, _| {}).unwrap().found[0]
+                .path
+                .clone()
+        };
+        assert_eq!(path(&img.0), "_huerfanos_30/x.bin");
+
+        // La entrada queda en el hueco de un índice de la raíz.
+        let block = &mut img.0[98304..][..4096];
+        block[..8].copy_from_slice(&[b'I', b'N', b'D', b'X', 40, 0, 9, 0]);
+        let entry = &mut block[64..];
+        entry[0] = 30;
+        entry[6] = 1;
+        entry[8] = 96; // largo de la entrada
+        entry[10] = 76; // y de su clave: 66 + 2 × 5
+        entry[16] = 5; // padre: la raíz
+        entry[16 + 56..][..4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        entry[16 + 64] = 5;
+        entry[16 + 65] = 1;
+        for (i, unit) in "Fotos".encode_utf16().enumerate() {
+            entry[16 + 66 + 2 * i..][..2].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(path(&img.0), "Fotos/x.bin");
     }
 
     fn only_state(mut src: Mem) -> State {

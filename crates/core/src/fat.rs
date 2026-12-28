@@ -974,7 +974,10 @@ pub(crate) mod tests {
         src.0[at(15)..][..doc.len() - 1024].copy_from_slice(&doc[1024..]);
         let len = src.len();
         let found = scan(&mut src, 0, len, &mut |_, _| {}).unwrap().found;
-        assert_eq!(crate::rebuild::rebuild(&mut src, &found[0], &[]), Some(doc));
+        assert_eq!(
+            crate::rebuild::rebuild(&mut src, &found[0], &[]).map(|r| r.bytes),
+            Some(doc)
+        );
     }
 
     #[test]
@@ -993,7 +996,10 @@ pub(crate) mod tests {
         }
         let len = src.len();
         let found = scan(&mut src, 0, len, &mut |_, _| {}).unwrap().found;
-        assert_eq!(crate::rebuild::rebuild(&mut src, &found[0], &[]), Some(doc));
+        assert_eq!(
+            crate::rebuild::rebuild(&mut src, &found[0], &[]).map(|r| r.bytes),
+            Some(doc)
+        );
     }
 
     #[test]

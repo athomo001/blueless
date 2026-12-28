@@ -1,6 +1,6 @@
 //! Rearma un archivo partido (*bifragment gap carving*, Garfinkel 2007), apartando
 //! antes los clusters que ya se sabe que son de otro. Solo acepta un resultado que
-//! confirmen las sumas de control del propio formato.
+//! confirmen las sumas de control del propio formato. JPEG no las tiene: ver `jpeg_join`.
 
 use crate::ntfs::{Data, Found};
 use crate::validate::{Verdict, audio, check, frame};
@@ -15,6 +15,7 @@ const BUDGET: u64 = 4 << 30; // bytes comprobados antes de rendirse
 fn ending(name: &str) -> Option<(usize, &'static [u8])> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
+        "jpg" | "jpeg" => Some((2, b"\xFF\xD9")),
         "png" => Some((12, b"\0\0\0\0IEND\xAE\x42\x60\x82")),
         // shortcut: ZIP sin comentario final, que es lo normal en Office.
         "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "jar" | "apk" | "epub" => {
@@ -24,9 +25,15 @@ fn ending(name: &str) -> Option<(usize, &'static [u8])> {
     }
 }
 
+/// Los bytes rearmados y si una suma de control los confirma.
+pub struct Rebuilt {
+    pub bytes: Vec<u8>,
+    pub proven: bool,
+}
+
 /// `claimed`: tramos (posición, longitud) de archivos ya comprobados. Sus clusters
 /// no pueden ser de este, y cada uno que se aparta acerca los trozos que sí lo son.
-pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> Option<Vec<u8>> {
+pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> Option<Rebuilt> {
     let (back, mark) = ending(&f.path)?;
     let Data::Runs(runs) = &f.data else {
         return None;
@@ -55,8 +62,19 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
         .collect();
     let mut spent = 0;
     let all = free.concat();
+    let proven = |bytes| Rebuilt {
+        bytes,
+        proven: true,
+    };
+    if mark == b"\xFF\xD9" {
+        let bytes = jpeg_join(&all, f.size as usize, cluster, &mut spent)?;
+        return Some(Rebuilt {
+            bytes,
+            proven: false,
+        });
+    }
     if let Some(file) = join(&all, f, cluster, back, mark, &mut spent) {
-        return Some(file);
+        return Some(proven(file));
     }
     let kind = match mark.len() {
         12 => &PNG,
@@ -65,7 +83,7 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     if let Some(file) = pieces(kind, &all, f.size as usize, cluster, &mut spent)
         && check(&f.path, &file) == Verdict::Verified
     {
-        return Some(file);
+        return Some(proven(file));
     }
     // Entrelazado con música: se apartan los clusters que son audio. En un cluster
     // pequeño puede caber una sola cabecera: vale si es igual a las de los seguros.
@@ -86,7 +104,100 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     if quiet.len() == free.len() {
         return None;
     }
-    join(&quiet.concat(), f, cluster, back, mark, &mut spent)
+    join(&quiet.concat(), f, cluster, back, mark, &mut spent).map(proven)
+}
+
+/// JPEG de una sola pasada con marcadores de reinicio: están todos los que exige su
+/// tamaño y en orden. Si no, dónde se nota el primer fallo (`None`: no se puede saber).
+fn restarts(d: &[u8]) -> Result<(), Option<usize>> {
+    let word = |at: usize| {
+        d.get(at..at + 2)
+            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    };
+    let (mut at, mut interval, mut blocks) = (2, 0, 0);
+    let expected = loop {
+        let (Some(&[0xFF, marker]), Some(len)) = (d.get(at..at + 2), word(at + 2)) else {
+            return Err(None);
+        };
+        match marker {
+            0xC0 | 0xC1 => {
+                let (Some(height), Some(width), Some(&n)) =
+                    (word(at + 5), word(at + 7), d.get(at + 9))
+                else {
+                    return Err(None);
+                };
+                let (mut h, mut v) = (1, 1);
+                // Con un solo componente, cada bloque va suelto.
+                for c in 0..if n > 1 { usize::from(n) } else { 0 } {
+                    let &s = d.get(at + 11 + 3 * c).ok_or(None)?;
+                    h = h.max(usize::from(s >> 4));
+                    v = v.max(usize::from(s & 15));
+                }
+                blocks = width.div_ceil(8 * h) * height.div_ceil(8 * v);
+            }
+            0xDD => interval = word(at + 4).ok_or(None)?,
+            0xDA if interval > 0 && blocks > 0 => {
+                at += 2 + len;
+                break blocks.div_ceil(interval) - 1;
+            }
+            // Progresivo u otra variante: no hay cuenta fiable.
+            0xDA | 0xC2..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(None),
+            _ => {}
+        }
+        at += 2 + len;
+    };
+    let mut seen = 0;
+    while let Some(&[byte, next]) = d.get(at..at + 2) {
+        match (byte, next) {
+            (0xFF, 0x00) => at += 2,
+            (0xFF, 0xD0..=0xD7) if usize::from(next - 0xD0) == seen % 8 => {
+                seen += 1;
+                at += 2;
+            }
+            (0xFF, 0xD9) if seen == expected => return Ok(()),
+            (0xFF, 0xFF) => at += 1,
+            (0xFF, _) => return Err(Some(at)),
+            _ => at += 1,
+        }
+    }
+    Err(Some(d.len()))
+}
+
+/// JPEG no trae sumas: solo se acepta si los marcadores cuadran y todas las uniones
+/// que cuadran dan el mismo archivo.
+// shortcut: dos trozos y el corte a lo sumo 64 clusters antes de donde se nota.
+fn jpeg_join(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Option<Vec<u8>> {
+    let mut file = window.get(..size)?.to_vec();
+    let Err(Some(fault)) = restarts(&file) else {
+        return None;
+    };
+    let last = fault.div_ceil(cluster).min(size.div_ceil(cluster) - 1);
+    let mut only: Option<Vec<u8>> = None;
+    for shift in (1..).map(|gap| gap * cluster) {
+        let Some(tail) = window.get(size - 2 + shift..size + shift) else {
+            break;
+        };
+        if tail != b"\xFF\xD9" {
+            continue;
+        }
+        for i in (last.saturating_sub(64).max(1)..=last).rev() {
+            let cut = i * cluster;
+            file[..cut].copy_from_slice(&window[..cut]);
+            file[cut..].copy_from_slice(&window[cut + shift..size + shift]);
+            *spent += size as u64;
+            // Sin probarlo todo no se sabe si es la única.
+            if *spent > BUDGET {
+                return None;
+            }
+            if restarts(&file).is_ok() {
+                match &only {
+                    Some(other) if *other != file => return None,
+                    _ => only = Some(file.clone()),
+                }
+            }
+        }
+    }
+    only
 }
 
 /// Un formato hecho de partes, cada una con su suma de control.
@@ -275,6 +386,43 @@ mod tests {
         let mut spent = 0;
         assert_eq!(pieces(&PNG, &disk, png.len(), 512, &mut spent), Some(png));
         assert_eq!(pieces(&PNG, &[0xEE; 4096], 2000, 512, &mut spent), None);
+    }
+
+    #[test]
+    fn a_jpeg_in_two_pieces_needs_its_restart_markers() {
+        // 16 bloques de 8×8 en gris, un marcador tras cada uno salvo el último.
+        let photo = |interval: u8| {
+            let mut jpg = vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 8, 0, 128, 1, 1, 0x11, 0,
+            ];
+            jpg.extend([0xFF, 0xDD, 0, 4, 0, interval]);
+            jpg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+            for block in 0..16u8 {
+                jpg.extend([block + 1; 300]);
+                if interval > 0 && block < 15 {
+                    jpg.extend([0xFF, 0xD0 + block % 8]);
+                }
+            }
+            jpg.extend([0xFF, 0xD9]);
+            jpg
+        };
+        let scattered = |jpg: &[u8]| {
+            let mut disk = jpg[..1536].to_vec();
+            disk.extend([0xEE; 512]);
+            disk.extend(&jpg[1536..]);
+            disk.resize(disk.len() + 4096, 0);
+            disk
+        };
+        let jpg = photo(1);
+        assert_eq!(restarts(&jpg), Ok(()));
+        let mut spent = 0;
+        let back = jpeg_join(&scattered(&jpg), jpg.len(), 512, &mut spent);
+        assert_eq!(back, Some(jpg));
+        let plain = photo(0);
+        assert_eq!(
+            jpeg_join(&scattered(&plain), plain.len(), 512, &mut spent),
+            None
+        );
     }
 
     #[test]

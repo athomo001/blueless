@@ -152,6 +152,20 @@ fn confirm(disk: &Disk, what: &str) -> io::Result<()> {
     ask(disk, &powershell(&script).unwrap_or_default(), what)
 }
 
+/// BO-04: no se borra un disco con una búsqueda abierta.
+fn claim(name: &str) -> io::Result<()> {
+    let lock = blueless_core::session::disk_lock(name)?;
+    lock.try_lock().map_err(|_| {
+        io::Error::other(tr!(
+            "prohibido: hay una búsqueda abierta sobre ese disco; ciérrala antes",
+            "forbidden: there is an open search on that disk; close it first"
+        ))
+    })?;
+    // Hasta que acabe el programa: que no empiece otra mientras se borra.
+    std::mem::forget(lock);
+    Ok(())
+}
+
 /// Enseña el disco y lo que tiene, y exige teclear su serie.
 fn ask(disk: &Disk, contents: &[String], what: &str) -> io::Result<()> {
     let gigabytes = disk.size as f64 / 1e9;
@@ -182,7 +196,7 @@ fn ask(disk: &Disk, contents: &[String], what: &str) -> io::Result<()> {
     let mut typed = String::new();
     io::stdin().lock().read_line(&mut typed)?;
     if typed.trim() == phrase(disk) {
-        Ok(())
+        claim(&disk.name)
     } else {
         Err(io::Error::other(tr!(
             "cancelado: no coincide",

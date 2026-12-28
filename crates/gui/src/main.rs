@@ -109,6 +109,8 @@ struct App {
     screen: Screen,
     task: Task,
     wipe: wipe::Wipe,
+    /// Mientras haya resultados de un disco, que nada lo borre (BO-04).
+    hold: session::Hold,
     sources: Vec<(String, String)>,
     source: Option<(PathBuf, String)>,
     dest: Option<PathBuf>,
@@ -166,6 +168,7 @@ impl App {
             screen: Screen::Source,
             task: Task::Recover,
             wipe: wipe::Wipe::default(),
+            hold: Default::default(),
             sources: session::sources(),
             source: None,
             dest: None,
@@ -202,6 +205,7 @@ impl App {
         let Some((source, _)) = self.source.clone() else {
             return;
         };
+        self.hold = session::hold(&source);
         let only = kinds()[self.kind].1;
         let deep = self.carve;
         let results = Results::new(source.clone(), ctx.clone());
@@ -280,6 +284,7 @@ impl App {
             results.push(item);
         }
         self.source = Some((source.clone(), source.display().to_string()));
+        self.hold = session::hold(&source);
         self.results = results;
         self.dest = None;
         self.engine = None;
@@ -555,6 +560,19 @@ impl App {
             }
             if self.task == Task::Recover
                 && ui
+                    .button(tr!(
+                        "Varios discos (RAID o LVM)…",
+                        "Several disks (RAID or LVM)…"
+                    ))
+                    .clicked()
+                && let Some(images) = rfd::FileDialog::new().pick_files()
+            {
+                let names: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
+                let source = format!("conjunto:{}", names.join(","));
+                chosen = Some((PathBuf::from(&source), source));
+            }
+            if self.task == Task::Recover
+                && ui
                     .button(tr!("Abrir sesión guardada…", "Open saved session…"))
                     .clicked()
             {
@@ -587,6 +605,8 @@ impl App {
         });
         if chosen.is_some() {
             self.source = chosen;
+            // El de la búsqueda anterior ya no se está mirando.
+            self.hold = Default::default();
             self.dest = None;
             self.wipe = wipe::Wipe::default();
             self.onto = None;

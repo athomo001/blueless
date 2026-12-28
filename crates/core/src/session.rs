@@ -17,8 +17,8 @@ use crate::lang::state_label;
 use crate::ntfs::{self, Found, State, Times};
 use crate::validate::{self, Verdict};
 use crate::{
-    BlockSource, FsKind, ImageFile, carve, diagnose, ext, fat, image, linux, rebuild, salvage,
-    title,
+    BlockSource, FsKind, ImageFile, apfs, btrfs, carve, diagnose, ext, fat, hfs, image, linux,
+    members, partitions, rebuild, salvage, title, xfs,
 };
 
 const TICK: Duration = Duration::from_millis(200);
@@ -263,9 +263,66 @@ fn disk_of(letter: char) -> Option<u32> {
     powershell(&script).first()?.parse().ok()
 }
 
+/// BO-04: el candado de un disco (su número en Windows, su ruta en Linux). Una
+/// búsqueda lo comparte; `blueless-disk` lo quiere para él solo. Se suelta solo
+/// al cerrarse el proceso.
+pub fn disk_lock(disk: &str) -> io::Result<File> {
+    let name: String = disk
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("blueless-uso-{name}.lock"));
+    // Primero sin crear: con `sudo` no se deja reabrir con `O_CREAT` lo de otro.
+    File::open(&path).or_else(|_| {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+    })
+}
+
+/// El disco en el que está un origen; `None` si es una imagen.
+fn disk_name(source: &Path) -> Option<String> {
+    if cfg!(windows) {
+        let device = source.to_str()?.strip_prefix(r"\\.\")?;
+        return match device.strip_prefix("PhysicalDrive") {
+            Some(n) => Some(n.into()),
+            None => disk_of(device.chars().next()?).map(|n| n.to_string()),
+        };
+    }
+    if !linux::is_block(source) {
+        return None;
+    }
+    let chain = linux::chain(source.to_str()?);
+    chain.into_iter().find(|d| d.1 == "disk").map(|d| d.0)
+}
+
+/// Candados de los discos que se están leyendo; mientras viva, no se pueden borrar.
+#[derive(Default)]
+pub struct Hold {
+    _locks: Vec<File>,
+}
+
+pub fn hold(source: &Path) -> Hold {
+    let locks = members(source)
+        .iter()
+        .filter_map(|m| {
+            let lock = disk_lock(&disk_name(m)?).ok()?;
+            lock.try_lock_shared().ok()?;
+            Some(lock)
+        })
+        .collect();
+    Hold { _locks: locks }
+}
+
 /// RS-02: no se guarda en la unidad ni en el disco que se están recuperando.
 /// Ante la duda, es inseguro.
 pub fn unsafe_destination(source: &Path, dest: &Path) -> bool {
+    members(source).iter().any(|disk| unsafe_on(disk, dest))
+}
+
+fn unsafe_on(source: &Path, dest: &Path) -> bool {
     let source = source.to_string_lossy();
     let Some(device) = source.strip_prefix(r"\\.\") else {
         return linux::unsafe_destination(Path::new(source.as_ref()), dest);
@@ -545,21 +602,35 @@ impl Run<'_> {
         loop {
             let before = broken.len();
             broken.retain_mut(|(f, saved, item)| {
-                let Some(bytes) = rebuild::rebuild(&mut self.img, f, &claimed) else {
+                let Some(rebuilt) = rebuild::rebuild(&mut self.img, f, &claimed) else {
                     return true;
                 };
+                // Lo que ninguna suma confirma lleva su marca en el nombre.
+                let mut name = saved.good.clone().into_os_string();
+                if !rebuilt.proven {
+                    name.push(".dudoso");
+                }
                 // Solo se reemplaza nuestra propia salida.
-                let done = create_new(&saved.good).and_then(|(mut file, path)| {
-                    file.write_all(&bytes)?;
+                let done = create_new(Path::new(&name)).and_then(|(mut file, path)| {
+                    file.write_all(&rebuilt.bytes)?;
                     fs::remove_file(&saved.path)?;
                     Ok(path)
                 });
                 let Ok(path) = done else { return true };
                 set_times(&path, f.times);
-                item.state = "comprobado";
-                item.note = tr!("rearmado de sus trozos", "reassembled from its pieces").into();
                 item.sha256 = sha256(&path).unwrap_or_default();
-                claimed.extend(f.ranges());
+                if rebuilt.proven {
+                    item.state = "comprobado";
+                    item.note = tr!("rearmado de sus trozos", "reassembled from its pieces").into();
+                    claimed.extend(f.ranges());
+                } else {
+                    item.state = "dudoso";
+                    item.note = tr!(
+                        "rearmado por sus marcadores, sin suma que lo confirme: revisar",
+                        "reassembled from its markers, no checksum confirms it: check it"
+                    )
+                    .into();
+                }
                 self.seen.insert(item.sha256.clone());
                 self.emit(item.clone());
                 false
@@ -736,8 +807,9 @@ impl Run<'_> {
             let mut done = HashSet::new();
             // 0: tabla vigente. 1: su zona (solo NTFS). 2: el volumen entero.
             let ntfs = v.fs == FsKind::Ntfs;
-            // En ext todo sale de sus tablas y su journal: con una pasada basta.
-            let passes: &[u8] = match (deep && v.fs != FsKind::Ext, ntfs) {
+            // Fuera de NTFS y FAT una sola pasada lo ve todo.
+            let single = !matches!(v.fs, FsKind::Ntfs | FsKind::Fat | FsKind::ExFat);
+            let passes: &[u8] = match (deep && !single, ntfs) {
                 (false, _) => &[0],
                 (true, false) => &[0, 2],
                 (true, true) => &[0, 1, 2],
@@ -750,6 +822,10 @@ impl Run<'_> {
                 let full = pass == 2;
                 let reader = match (ntfs, pass) {
                     _ if v.fs == FsKind::Ext => ext::scan,
+                    _ if v.fs == FsKind::Xfs => xfs::scan,
+                    _ if v.fs == FsKind::Hfs => hfs::scan,
+                    _ if v.fs == FsKind::Apfs => apfs::scan,
+                    _ if v.fs == FsKind::Btrfs => btrfs::scan,
                     (true, 0) => ntfs::quick,
                     (true, 1) => ntfs::nearby,
                     (true, _) => ntfs::scan,
@@ -810,6 +886,12 @@ impl Run<'_> {
                 }
                 if let Some(c) = scan.other_cluster.filter(|_| full) {
                     self.warn(trf!("Los restos usaban clusters de {c} bytes, distintos del actual: se leen con los suyos. Revisa lo que no salga como comprobado.", "The leftovers used {c}-byte clusters, unlike the current ones: they are read with their own. Check whatever is not marked verified."
+                    ));
+                }
+                if v.fs == FsKind::Xfs && !scan.found.is_empty() {
+                    self.warn(tr!(
+                        "XFS no guarda el tamaño de lo borrado: los archivos salen redondeados al bloque, con ceros al final.",
+                        "XFS does not keep the size of deleted files: they come out rounded up to the block, ending in zeros."
                     ));
                 }
                 restore_recycled(&mut self.img, &mut scan.found);
@@ -967,12 +1049,12 @@ fn why_unsupported(fs: FsKind) -> Option<&'static str> {
             "LUKS encrypted: open it first"
         ),
         FsKind::Lvm => tr!(
-            "miembro de LVM: todavía no se sabe ensamblar",
-            "LVM member: assembling is not supported yet"
+            "LVM con volúmenes repartidos en varios discos o tramos: esos no se saben ensamblar",
+            "LVM volumes spread over several disks or segments: those cannot be assembled"
         ),
         FsKind::Raid => tr!(
-            "miembro de un RAID de Linux: todavía no se sabe ensamblar",
-            "Linux RAID member: assembling is not supported yet"
+            "miembro de un RAID de Linux que no es espejo: todavía no se sabe ensamblar",
+            "member of a non-mirror Linux RAID: assembling is not supported yet"
         ),
         FsKind::Refs => tr!("ReFS: todavía no soportado", "ReFS: not supported yet"),
         _ => return None,
@@ -1032,7 +1114,8 @@ fn copy_out(
 /// Tramos que necesita una copia de "solo datos en uso".
 fn used_ranges(img: &mut ImageFile) -> io::Result<Vec<(u64, u64)>> {
     let len = img.len();
-    let layout = diagnose(img)?;
+    // Sin abrir LVM ni RAID: sus metadatos también tienen que ir en la copia.
+    let layout = partitions(img)?;
     // Tablas de particiones: principio del disco y copia GPT del final.
     let first = layout.volumes.iter().map(|v| v.offset).min().unwrap_or(len);
     let tail = len.saturating_sub(1 << 20);
@@ -1256,6 +1339,7 @@ pub fn recover(
             "unsafe target: it is inside what is being recovered"
         )));
     }
+    let _hold = hold(source);
     let mut run = Run {
         img: ImageFile::open(source)?,
         options,
@@ -1333,6 +1417,7 @@ pub fn restore(
             free >> 20
         )));
     }
+    let _hold = hold(source);
     let mut run = Run {
         img: ImageFile::open(source)?,
         options: Options {
@@ -1516,6 +1601,16 @@ pub(crate) fn member(d: &[u8], wanted: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_being_searched_cannot_be_taken_for_erasing() {
+        let name = format!("prueba{}", std::process::id());
+        let reading = disk_lock(&name).unwrap();
+        reading.try_lock_shared().unwrap();
+        assert!(disk_lock(&name).unwrap().try_lock().is_err());
+        drop(reading);
+        assert!(disk_lock(&name).unwrap().try_lock().is_ok());
+    }
 
     #[test]
     fn recycle_bin_info_gives_the_original_path() {

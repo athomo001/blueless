@@ -25,6 +25,7 @@ const USAGE: &str = r#"Uso:
   blueless check    <archivo>                (¿está íntegro o mezclado?)
 El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
+Varios discos de un RAID o LVM de Linux: conjunto:a.img,b.img,c.img
 --rapido mira solo la tabla de archivos."#;
 
 /// Como `println!`, pero cerrar la tubería no corta una recuperación a medias.
@@ -43,6 +44,7 @@ const USAGE_EN: &str = r#"Usage:
   blueless check    <file>                   (is it intact or mixed?)
 The source is an image (.img/.dd), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
+Several disks of a Linux RAID or LVM: conjunto:a.img,b.img,c.img
 --compacta: zero areas take no space. --solo-datos: data in use only.
 --caso: case details for the audit log. --rapido: file table only."#;
 

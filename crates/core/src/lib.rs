@@ -1,19 +1,25 @@
 //! Motor de Blueless. Todo lo leído del origen es entrada hostil.
 
+pub mod apfs;
 pub mod audit;
+pub mod btrfs;
 pub mod carve;
 pub mod ext;
 pub mod fat;
+pub mod hfs;
 pub mod image;
 pub mod lang;
 pub mod linux;
 mod lznt1;
 pub mod ntfs;
+mod pool;
 pub mod rebuild;
 pub mod session;
 pub mod shadow;
+mod sweep;
 mod title;
 pub mod validate;
+pub mod xfs;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -54,6 +60,18 @@ pub trait BlockSource {
         self.len() == 0
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Volúmenes que el origen ya sabe dónde están, como (posición, tamaño).
+    fn parts(&self) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+}
+
+/// Varios discos de un RAID o LVM se nombran `conjunto:a,b,c`.
+pub fn members(path: &Path) -> Vec<std::path::PathBuf> {
+    match path.to_str().and_then(|p| p.strip_prefix("conjunto:")) {
+        Some(list) => list.split(',').map(Into::into).collect(),
+        None => vec![path.into()],
+    }
 }
 
 /// Imagen en disco o dispositivo crudo (`\\.\E:`, `/dev/sdb`; requiere administrador).
@@ -64,10 +82,27 @@ pub struct ImageFile {
     align: u64,
     /// Tramos que el mapa `<imagen>.map` declara no leídos.
     bad: Vec<(u64, u64)>,
+    /// Si el origen son varios discos, se lee de ellos y no de `file`.
+    set: Option<Box<pool::Set>>,
 }
 
 impl ImageFile {
     pub fn open(path: &Path) -> io::Result<Self> {
+        let several = members(path);
+        if path.to_string_lossy().starts_with("conjunto:") {
+            let opened = several
+                .iter()
+                .map(|p| Ok(Box::new(Self::open(p)?) as Box<dyn BlockSource>))
+                .collect::<io::Result<Vec<_>>>()?;
+            let set = pool::Set::assemble(opened)?;
+            return Ok(Self {
+                file: File::open(&several[0])?,
+                len: set.len(),
+                align: 1,
+                bad: Vec::new(),
+                set: Some(Box::new(set)),
+            });
+        }
         let mut file = File::open(path)?; // File::open es solo lectura
         if path.to_string_lossy().starts_with(r"\\.\") {
             let len = probe_len(&mut file)?;
@@ -76,6 +111,7 @@ impl ImageFile {
                 len,
                 align: 4096,
                 bad: Vec::new(),
+                set: None,
             });
         }
         let len = file.seek(SeekFrom::End(0))?;
@@ -91,6 +127,7 @@ impl ImageFile {
             len,
             align: 1,
             bad,
+            set: None,
         })
     }
 }
@@ -133,7 +170,14 @@ impl BlockSource for ImageFile {
         self.len
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if let Some(set) = &mut self.set {
+            return set.read_at(offset, buf);
+        }
         let stop = offset.saturating_add(buf.len() as u64);
+        // Las posiciones salen del disco: una absurda es un error, no un desbordamiento.
+        if stop > self.len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         if self
             .bad
             .iter()
@@ -155,6 +199,9 @@ impl BlockSource for ImageFile {
         buf.copy_from_slice(&wide[(offset - start) as usize..][..buf.len()]);
         Ok(())
     }
+    fn parts(&self) -> Option<Vec<(u64, u64)>> {
+        self.set.as_ref()?.parts.clone()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +211,10 @@ pub enum FsKind {
     Fat,
     /// Se reconocen para avisar; no se escanean como disco normal (RF-25).
     Ext,
+    Xfs,
+    Btrfs,
+    Apfs,
+    Hfs,
     Refs,
     BitLocker,
     Luks,
@@ -174,7 +225,17 @@ pub enum FsKind {
 
 impl FsKind {
     pub fn supported(self) -> bool {
-        matches!(self, Self::Ntfs | Self::ExFat | Self::Fat | Self::Ext)
+        matches!(
+            self,
+            Self::Ntfs
+                | Self::ExFat
+                | Self::Fat
+                | Self::Ext
+                | Self::Xfs
+                | Self::Btrfs
+                | Self::Apfs
+                | Self::Hfs
+        )
     }
 }
 
@@ -219,6 +280,15 @@ fn identify(boot: &[u8; 512]) -> (FsKind, Option<u64>) {
     }
     if &boot[3..7] == b"ReFS" {
         return (FsKind::Refs, None);
+    }
+    if boot.starts_with(b"XFSB") {
+        let block = u32::from_be_bytes([boot[4], boot[5], boot[6], boot[7]]);
+        let block = Some(u64::from(block)).filter(|b| b.is_power_of_two());
+        return (FsKind::Xfs, block);
+    }
+    if &boot[32..36] == b"NXSB" {
+        let block = u32::from_le_bytes([boot[36], boot[37], boot[38], boot[39]]);
+        return (FsKind::Apfs, Some(block.into()));
     }
     if boot.starts_with(b"LUKS\xBA\xBE") {
         return (FsKind::Luks, None);
@@ -277,6 +347,10 @@ fn other(src: &mut dyn BlockSource, offset: u64) -> FsKind {
         FsKind::Raid
     } else if at(1024).is_some_and(|b| b[56..58] == [0x53, 0xEF]) {
         FsKind::Ext
+    } else if at(1024).is_some_and(|b| hfs::is_volume(&b)) {
+        FsKind::Hfs
+    } else if at(btrfs::SUPER).is_some_and(|b| b[0x40..0x48] == *btrfs::MAGIC) {
+        FsKind::Btrfs
     } else {
         FsKind::Unknown
     }
@@ -331,6 +405,23 @@ fn partition(src: &mut dyn BlockSource, offset: u64, size: u64) -> Volume {
         v.fs = other(src, offset);
     }
     v
+}
+
+/// Mapa de particiones de Apple: una entrada por sector, desde el segundo.
+fn apple_map(src: &mut dyn BlockSource) -> Option<Vec<Volume>> {
+    let be =
+        |b: &[u8; 512], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let first = read_sector(src, 512).filter(|b| b.starts_with(b"PM"))?;
+    let mut volumes = Vec::new();
+    for i in 1..=u64::from(be(&first, 4).min(128)) {
+        let Some(e) = read_sector(src, i * 512).filter(|b| b.starts_with(b"PM")) else {
+            break;
+        };
+        let start = u64::from(be(&e, 8)) * 512;
+        let size = u64::from(be(&e, 12)) * 512;
+        volumes.push(partition(src, start, size));
+    }
+    Some(volumes)
 }
 
 /// Particiones lógicas: cada EBR da una y apunta al siguiente, contando desde el primero.
@@ -451,7 +542,27 @@ pub fn lost_volumes(src: &mut dyn BlockSource, progress: &mut dyn FnMut(u64, u64
 
 /// Busca volúmenes: sistema de archivos sin tabla, GPT (512 o 4096) o MBR.
 pub fn diagnose(src: &mut dyn BlockSource) -> io::Result<Layout> {
+    let mut layout = partitions(src)?;
+    layout.volumes = std::mem::take(&mut layout.volumes)
+        .into_iter()
+        .flat_map(|v| pool::open(src, v))
+        .collect();
+    Ok(layout)
+}
+
+/// Como `diagnose`, sin mirar dentro de LVM ni de RAID.
+pub(crate) fn partitions(src: &mut dyn BlockSource) -> io::Result<Layout> {
     let len = src.len();
+    if let Some(parts) = src.parts() {
+        return Ok(Layout {
+            table: "conjunto",
+            sector_size: 512,
+            volumes: parts
+                .into_iter()
+                .map(|(at, size)| partition(src, at, size))
+                .collect(),
+        });
+    }
     let layout = |table, sector_size, volumes| {
         Ok(Layout {
             table,
@@ -468,6 +579,9 @@ pub fn diagnose(src: &mut dyn BlockSource) -> io::Result<Layout> {
         if let Some(volumes) = gpt(src, sector) {
             return layout("GPT", sector, volumes);
         }
+    }
+    if let Some(volumes) = apple_map(src) {
+        return layout("APM", 512, volumes);
     }
     if let Some(mbr) = first.filter(|m| m[510..] == [0x55, 0xAA]) {
         let mut at = |sector: u64| {

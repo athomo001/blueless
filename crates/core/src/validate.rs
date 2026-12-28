@@ -200,6 +200,8 @@ fn jpeg(d: &[u8]) -> Verdict {
     ));
     let mut at = 2;
     let mut scanning = false;
+    // Los marcadores de reinicio van numerados de 0 a 7: un salto delata un hueco.
+    let mut restart = 0xD0;
     while at + 1 < d.len() {
         if scanning && d[at] != 0xFF {
             at += 1;
@@ -210,7 +212,14 @@ fn jpeg(d: &[u8]) -> Verdict {
         }
         match d[at + 1] {
             0xFF => at += 1,
-            0x00 | 0xD0..=0xD7 if scanning => at += 2,
+            0x00 if scanning => at += 2,
+            m @ 0xD0..=0xD7 if scanning => {
+                if m != restart {
+                    return bad;
+                }
+                restart = 0xD0 + (m - 0xD0 + 1) % 8;
+                at += 2;
+            }
             0xD9 => return trailing(&d[at + 2..], Consistent),
             m @ (0xC0..=0xCF | 0xDA..=0xEF | 0xFE) => {
                 let Some(len) = d.get(at + 2..at + 4) else {
@@ -222,6 +231,7 @@ fn jpeg(d: &[u8]) -> Verdict {
                 }
                 at += 2 + len;
                 scanning = m == 0xDA;
+                restart = 0xD0;
             }
             _ => return bad,
         }

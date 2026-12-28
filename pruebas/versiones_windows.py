@@ -5,7 +5,10 @@ Solo en la integración continua. Solo escribe en el disco virtual que ella mism
 import os, subprocess, sys, tempfile
 from pathlib import Path
 
-from formato_windows import BLUELESS, LETRA, RAIZ, diskpart, powershell
+from formato_windows import BLUELESS, RAIZ, diskpart, powershell
+
+# Otra letra que las demás pruebas: si alguna dejó su disco puesto, no se mezclan.
+LETRA = "T"
 
 
 def main():

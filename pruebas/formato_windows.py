@@ -108,7 +108,9 @@ def main():
                 if n != total:
                     fallos.append(f"{sistema} borrado: {n}/{total}")
 
-                for caso, cluster in (("formato, mismo cluster", "4096"), ("formato, otro cluster", "8192")):
+                # FAT32 en 512 MB no admite 8192: quedarían muy pocos clusters.
+                otro = "2048" if sistema == "FAT32" else "8192"
+                for caso, cluster in (("formato, mismo cluster", "4096"), ("formato, otro cluster", otro)):
                     formatear(sistema, "4096")
                     escribir(originales)
                     formatear(sistema, cluster)

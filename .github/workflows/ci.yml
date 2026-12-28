@@ -85,7 +85,8 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/origen
           cd fuzz/corpus/origen
-          truncate -s 1M fat exfat ntfs ext4
+          truncate -s 1M fat exfat ext4
+          truncate -s 1050K ntfs   # NTFS reserva un sector: con 1 MiB justo no cabe
           mkfs.vfat fat
           mkfs.exfat -b 4k -c 4k exfat
           mkntfs -F -Q -s 512 -c 512 ntfs

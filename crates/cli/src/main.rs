@@ -17,8 +17,9 @@ const USAGE: &str = r"Uso:
   blueless scan     <origen> [--rapido]
   blueless recover  <origen> <carpeta> [--rapido]
   blueless check    <archivo>                (¿está íntegro o mezclado?)
-El origen es una imagen (.img/.dd), una unidad como \\.\E: o un disco como
-\\.\PhysicalDrive1 (como administrador). --rapido mira solo la tabla de archivos.";
+El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
+\\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
+--rapido mira solo la tabla de archivos.";
 
 /// Como `println!`, pero cerrar la tubería no corta una recuperación a medias.
 macro_rules! say {
@@ -76,7 +77,9 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("Error: {e}");
             if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("Para leer una unidad hay que ejecutar como administrador.");
+                eprintln!(
+                    "Para leer una unidad hay que ejecutar como administrador (Linux: sudo)."
+                );
                 return ExitCode::from(3);
             }
             ExitCode::FAILURE

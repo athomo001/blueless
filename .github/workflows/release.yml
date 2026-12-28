@@ -20,18 +20,14 @@ permissions:
   contents: read
 
 jobs:
-  pruebas:
-    uses: ./.github/workflows/ci.yml
-
-  windows:
-    needs: pruebas
-    if: github.ref == 'refs/heads/main'
-    runs-on: windows-latest
-    permissions:
-      contents: write
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.numero.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - name: Número de versión
+        id: numero
         shell: pwsh
         run: |
           if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+)\.(\d+)\.(\d+)"') { throw 'Cargo.toml sin versión' }
@@ -41,12 +37,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'no se pudieron leer las etiquetas' }
           $parche = if ($usados) { ($usados | Measure-Object -Maximum).Maximum + 1 } else { $primero }
           $v = "$serie.$parche"
-          (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$v`"" | Set-Content Cargo.toml
-          "VERSION=$v" >> $env:GITHUB_ENV
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+  pruebas:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publicar:
+    needs: [version, pruebas]
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Versión en Cargo.toml
+        shell: pwsh
+        run: (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$env:VERSION`"" | Set-Content Cargo.toml
       # Solo actualiza en Cargo.lock los paquetes propios, que cambiaron de número.
       - run: cargo update --workspace
       - run: cargo build --release --locked
       - run: choco install innosetup -y --no-progress
+      - uses: actions/download-artifact@v4
+        with:
+          name: paquetes-linux
+          path: dist
       - name: Instalador y zip
         shell: pwsh
         run: |

@@ -31,7 +31,7 @@ Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 > [!WARNING]
 > **Versión inicial (0.0.1), poco probada en discos reales.** No la uses como única esperanza para datos que no puedes perder. Recupera siempre a **otro disco**.
 
-**Plataforma:** por ahora, solo Windows 10 y 11. Una versión para Linux se verá más adelante.
+**Plataforma:** Windows 10 y 11, y Linux de 64 bits (recién añadido: falta probarlo en equipos reales).
 
 ## Qué hace
 
@@ -65,6 +65,17 @@ Vista previa dentro del programa: imágenes, primera página de PDF y texto de d
 
 El instalador y el zip portable de cada versión están en *Releases*, con sus huellas en `SHA256.txt`. Aún no van firmados, así que Windows puede avisar al abrirlos.
 
+En Linux hay tres paquetes:
+
+```
+sudo apt install ./blueless_*.deb        # Debian, Ubuntu, Mint
+sudo dnf install ./blueless-*.rpm        # Fedora y parecidas
+chmod +x blueless-*.AppImage && ./blueless-*.AppImage            # cualquiera, sin instalar
+./blueless-*.AppImage --consola list     # la consola desde el AppImage
+```
+
+Para leer un disco hacen falta permisos: en la ventana, «Reabrir como administrador»; en la consola, `sudo`. El AppImage no trae el borrado de discos; necesita FUSE (o `--appimage-extract-and-run`) y, como administrador, `zenity` para elegir archivos.
+
 Desde el código, con [Rust](https://rustup.rs) 1.92 o posterior:
 
 ```
@@ -85,7 +96,7 @@ blueless hash     <archivo>
 blueless check    <archivo>
 ```
 
-`<origen>` es una imagen, una unidad como `\\.\E:` o un disco como `\\.\PhysicalDrive1` (como administrador). `--rapido` mira solo la tabla de archivos.
+`<origen>` es una imagen, una unidad como `\\.\E:` o un disco como `\\.\PhysicalDrive1` (como administrador). En Linux, `/dev/sdb1` o `/dev/sdb` (con `sudo`). `--rapido` mira solo la tabla de archivos.
 
 **Clonado:** `image` lee lo sano, al final rescata lo dañado y deja un mapa (`<destino.img>.map`) que debe quedarse junto a la imagen. Si se corta, repite la orden y continúa. Con `--solo-datos` ocupa menos, pero **no copia lo borrado ni lo formateado**.
 
@@ -140,7 +151,7 @@ Nada de esto está hecho todavía.
 - *Fuzzing* de los lectores de disco.
 - Comparación pública con los casos de NIST.
 - Firma del instalador y de los ejecutables.
-- Versión para Linux (a futuro).
+- Probar la versión de Linux en equipos y discos reales.
 
 ## Borrar discos
 
@@ -150,6 +161,14 @@ Nada de esto está hecho todavía.
 blueless-disk rapido E:    formato rápido: lo borrado se puede recuperar
 blueless-disk seguro E:    ceros en todo el volumen y formato
 blueless-disk ceros  2     ceros en todo el disco 2, con verificación
+```
+
+En Linux se indica el dispositivo (míralo con `lsblk`) y se niega sobre el disco del sistema y sobre lo que esté montado. El número de serie aparece en pantalla justo antes de pedirlo.
+
+```
+sudo blueless-disk rapido /dev/sdb1
+sudo blueless-disk seguro /dev/sdb1
+sudo blueless-disk ceros  /dev/sdb
 ```
 
 > [!CAUTION]
@@ -176,6 +195,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 python pruebas/dftt_ntfs.py   # imagen forense pública: 9 borrados deben salir idénticos
 python pruebas/fat_real.py    # Linux: crea volúmenes FAT y exFAT y borra archivos
+python pruebas/ext_real.py    # Linux: lo mismo con ext2, ext3 y ext4
+python pruebas/linux_real.py  # Linux: lista de discos, destino seguro y borrado
 ```
 
 **Versiones:** cada subida de código a `main` corre las pruebas y, si pasan, publica sola una versión nueva. Los cambios que solo tocan documentación (`*.md`, `docs/`) no generan versión. El parche sube solo; para cambiar de serie (0.1, 1.0) se edita `version` en `Cargo.toml`.

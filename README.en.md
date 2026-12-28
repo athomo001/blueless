@@ -105,7 +105,7 @@ blueless check    <file>
 
 `<source>` is an image, a drive such as `\\.\E:` or a disk such as `\\.\PhysicalDrive1` (as administrator). On Linux, `/dev/sdb1` or `/dev/sdb` (with `sudo`). `--rapido` (quick) looks only at the file table.
 
-**Cloning:** `image` reads the healthy areas first, rescues the damaged ones at the end and writes a map (`<target.img>.map`) that must stay next to the image. If interrupted, run the same command again to resume. The SHA-256 and a hash-chained audit log are kept next to the image; `blueless verify <target.img>` checks them. With `--compacta` zero areas take no space. `--solo-datos` (data only) takes less space, but **does not copy anything deleted or formatted**.
+**Cloning:** `image` reads the healthy areas first, rescues the damaged ones at the end and writes a map (`<target.img>.map`) that must stay next to the image. If interrupted, run the same command again to resume. Recovering leaves a report (`blueless-reporte.html` and `.csv`) and an audit log in the target folder. The SHA-256 and a hash-chained audit log are kept next to the image; `blueless verify <target.img>` checks them, and `--caso "…"` records case details in the log. With `--compacta` zero areas take no space. `--solo-datos` (data only) takes less space, but **does not copy anything deleted or formatted**.
 
 ## File states
 
@@ -164,7 +164,9 @@ None of this is done yet.
 
 ## Erasing disks
 
-In the window: the **Borrar** (erase) tab. It runs this same program, so it asks for the same confirmations. Cloning has its own tab.
+The program is in Spanish and English: it follows the system, can be switched on the first screen, and `BLUELESS_LANG=en` forces it.
+
+In the window: the **Erase** tab. It runs this same program, so it asks for the same confirmations. Cloning has its own tab.
 
 Disk-to-disk cloning, verified by reading back (**the target is overwritten completely**):
 

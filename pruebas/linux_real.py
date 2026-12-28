@@ -12,7 +12,7 @@ BIN = RAIZ / "target" / "debug"
 
 
 def sudo(*orden, entrada=None):
-    return subprocess.run(["sudo", *map(str, orden)], input=entrada, capture_output=True, text=True)
+    return subprocess.run(["sudo", "env", "BLUELESS_LANG=es", *map(str, orden)], input=entrada, capture_output=True, text=True)
 
 
 def bien(*orden, entrada=None):

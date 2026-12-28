@@ -1,6 +1,7 @@
 //! Borrado y clonado a disco. Aquí no hay código que escriba en discos (BO-01): se llama a
 //! `blueless-disk`, que comprueba el disco y exige confirmar, y se muestra lo que dice.
 
+use blueless_core::{tr, trf};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -11,26 +12,37 @@ use eframe::egui::{self, RichText};
 use crate::theme::{self, AMBER, GREEN, RED, SOFT};
 
 /// (orden de `blueless-disk`, nombre, qué pasa, necesita el disco entero)
-const MODES: [(&str, &str, &str, bool); 3] = [
-    (
-        "rapido",
-        "Formato rápido",
-        "Deja la unidad vacía, pero LO BORRADO SE PUEDE RECUPERAR.",
-        false,
-    ),
-    (
-        "seguro",
-        "Formato seguro",
-        "Escribe ceros en toda la unidad y la formatea.",
-        false,
-    ),
-    (
-        "ceros",
-        "Ceros en todo el disco",
-        "Borra el disco entero, particiones incluidas. Elige un «Disco», no una «Unidad».",
-        true,
-    ),
-];
+fn modes() -> [(&'static str, &'static str, &'static str, bool); 3] {
+    [
+        (
+            "rapido",
+            tr!("Formato rápido", "Quick format"),
+            tr!(
+                "Deja la unidad vacía, pero LO BORRADO SE PUEDE RECUPERAR.",
+                "Empties the drive, but DELETED DATA CAN BE RECOVERED."
+            ),
+            false,
+        ),
+        (
+            "seguro",
+            tr!("Formato seguro", "Secure format"),
+            tr!(
+                "Escribe ceros en toda la unidad y la formatea.",
+                "Writes zeros over the whole drive and formats it."
+            ),
+            false,
+        ),
+        (
+            "ceros",
+            tr!("Ceros en todo el disco", "Zero the whole disk"),
+            tr!(
+                "Borra el disco entero, particiones incluidas. Elige un «Disco», no una «Unidad».",
+                "Erases the whole disk, partitions included. Choose a «Disk», not a «Drive»."
+            ),
+            true,
+        ),
+    ]
+}
 
 /// Así termina la pregunta de `blueless-disk`.
 const PROMPT: &[u8] = "»: ".as_bytes();
@@ -53,7 +65,7 @@ pub struct Wipe {
 
 /// Lo que se le pasa a `blueless-disk`; `None` si ese modo no sirve para lo elegido.
 fn target(path: &str, label: &str, whole_disk: bool) -> Option<String> {
-    let is_disk = label.starts_with("Disco ");
+    let is_disk = label.starts_with("Disco ") || label.starts_with("Disk ");
     if whole_disk != is_disk && (whole_disk || path.starts_with(r"\\.\")) {
         return None;
     }
@@ -103,6 +115,7 @@ fn launch(order: &[String], ctx: &egui::Context) -> std::io::Result<Running> {
         .with_file_name(format!("blueless-disk{}", std::env::consts::EXE_SUFFIX));
     let mut command = Command::new(exe);
     command
+        .env("BLUELESS_LANG", blueless_core::lang::code())
         .args(order)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -146,16 +159,16 @@ impl Wipe {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, path: &str, label: &str) {
         self.receive();
-        ui.heading("Borrar");
+        ui.heading(tr!("Borrar", "Erase"));
         ui.label(RichText::new(label).color(SOFT));
         ui.add_space(8.0);
-        let (order, _, effect, whole_disk) = MODES[self.mode];
+        let (order, _, effect, whole_disk) = modes()[self.mode];
         let chosen = target(path, label, whole_disk);
         theme::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add_enabled_ui(!self.busy(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, (_, name, ..)) in MODES.iter().enumerate() {
+                    for (i, (_, name, ..)) in modes().iter().enumerate() {
                         let tile = egui::Button::selectable(self.mode == i, *name)
                             .frame_when_inactive(true)
                             .min_size([180.0, 48.0].into());
@@ -170,12 +183,20 @@ impl Wipe {
             ui.label(effect);
             ui.colored_label(
                 AMBER,
-                "⚠ En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado.",
+                tr!(
+                    "⚠ En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado.",
+                    "⚠ On SSDs, flash drives and cards, overwriting does not guarantee erasure."
+                ),
             );
         });
         ui.add_space(8.0);
         let order = chosen.map(|target| vec![order.to_string(), target]);
-        self.run(ui, order, "Revisar y borrar…", "Borrar definitivamente");
+        self.run(
+            ui,
+            order,
+            tr!("Revisar y borrar…", "Review and erase…"),
+            tr!("Borrar definitivamente", "Erase permanently"),
+        );
     }
 
     /// Lanza `blueless-disk`, muestra lo que dice y contesta a su pregunta.
@@ -200,7 +221,7 @@ impl Wipe {
                         let _ = writeln!(input, "{}", self.typed);
                         self.said.push(b'\n');
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(tr!("Cancelar", "Cancel")).clicked() {
                         running.input = None;
                         self.said.push(b'\n');
                     }
@@ -209,18 +230,24 @@ impl Wipe {
             Some(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Trabajando. No desconectes el disco ni cierres Blueless");
+                    ui.label(tr!(
+                        "Trabajando. No desconectes el disco ni cierres Blueless",
+                        "Working. Do not unplug the disk or close Blueless"
+                    ));
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
             None => {
                 match self.ok {
-                    Some(true) => ui.colored_label(GREEN, "✔ Terminado"),
-                    Some(false) => ui.colored_label(RED, "✖ No se completó"),
+                    Some(true) => ui.colored_label(GREEN, tr!("✔ Terminado", "✔ Finished")),
+                    Some(false) => {
+                        ui.colored_label(RED, tr!("✖ No se completó", "✖ Not completed"))
+                    }
                     None => ui.label(
-                        RichText::new(
+                        RichText::new(tr!(
                             "Antes de borrar nada verás el disco y tendrás que confirmar",
-                        )
+                            "Before erasing anything you will see the disk and have to confirm"
+                        ))
                         .color(SOFT),
                     ),
                 };
@@ -234,7 +261,11 @@ impl Wipe {
                     match launch(order, ui.ctx()) {
                         Ok(running) => self.running = Some(running),
                         Err(e) => {
-                            self.said = format!("No se pudo abrir blueless-disk: {e}").into_bytes();
+                            self.said = trf!(
+                                "No se pudo abrir blueless-disk: {e}",
+                                "Could not start blueless-disk: {e}"
+                            )
+                            .into_bytes();
                             self.ok = Some(false);
                         }
                     }

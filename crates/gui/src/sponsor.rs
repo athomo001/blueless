@@ -1,6 +1,7 @@
 //! Botón de patrocinio que se quita con un token firmado (sponsor-unlocker).
 //! Es una cortesía, no una protección: la app nunca restringe nada.
 
+use blueless_core::{tr, trf};
 use std::io::{Error, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -79,12 +80,15 @@ impl Sponsor {
     fn unlock(&mut self, dir: &Path, token: &str, now: u64) -> Result<(), String> {
         let token = token.trim();
         if token.is_empty() {
-            return Err("Pega el token".into());
+            return Err(tr!("Pega el token", "Paste the token").into());
         }
         if now < self.locked_until {
             // Durante la espera no se mira la firma.
             let minutes = (self.locked_until - now).div_ceil(60);
-            return Err(format!("Espera {minutes} min antes de reintentar"));
+            return Err(trf!(
+                "Espera {minutes} min antes de reintentar",
+                "Wait {minutes} min before trying again"
+            ));
         }
         let valid = verify(&public_key(), &self.instance_id, token);
         if valid {
@@ -103,7 +107,11 @@ impl Sponsor {
         self.save(dir).map_err(|e| e.to_string())?;
         match valid {
             true => Ok(()),
-            false => Err("Token no válido para esta instalación".into()),
+            false => Err(tr!(
+                "Token no válido para esta instalación",
+                "Token not valid for this installation"
+            )
+            .into()),
         }
     }
 }
@@ -135,7 +143,8 @@ fn new_instance_id() -> std::io::Result<String> {
     let mut id = String::new();
     let mut bytes = [0u8; 64];
     while id.len() < 64 {
-        getrandom::fill(&mut bytes).map_err(|_| Error::other("sin generador aleatorio"))?;
+        getrandom::fill(&mut bytes)
+            .map_err(|_| Error::other(tr!("sin generador aleatorio", "no random generator")))?;
         let chars = bytes
             .iter()
             .filter(|&&b| b < 248)
@@ -178,7 +187,7 @@ impl Panel {
             return;
         }
         let level = self.state.as_ref().map_or(0, |s| s.failed_attempts.min(4)) as f32;
-        let text = RichText::new("♥  Patrocinar")
+        let text = RichText::new(tr!("♥  Patrocinar", "♥  Sponsor"))
             .font(theme::semi(16.0 + 2.0 * level))
             .color(Color32::WHITE);
         let size = egui::vec2(160.0 + 16.0 * level, 40.0 + 6.0 * level);
@@ -206,30 +215,32 @@ impl Panel {
         }
         let modal = egui::Modal::new(egui::Id::unique("patrocinio")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Patrocinar");
+            ui.heading(tr!("Patrocinar", "Sponsor"));
             ui.label(
-                "Blueless funciona completo sin pagar. Si patrocinas, envía este \
-                 identificador y recibirás un token que quita el botón.",
+                tr!(
+                    "Blueless funciona completo sin pagar. Si patrocinas, envía este identificador y recibirás un token que quita el botón.",
+                    "Blueless works fully without paying. If you sponsor it, send this identifier and you will get a token that removes the button."
+                ),
             );
-            ui.hyperlink_to("Patrocinar en GitHub", URL);
+            ui.hyperlink_to(tr!("Patrocinar en GitHub", "Sponsor on GitHub"), URL);
             if let Some(state) = &mut self.state {
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(&state.instance_id).monospace()).wrap());
-                if ui.button("Copiar identificador").clicked() {
+                if ui.button(tr!("Copiar identificador", "Copy identifier")).clicked() {
                     ui.ctx().copy_text(state.instance_id.clone());
                 }
                 ui.add_space(8.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.token)
-                        .hint_text("Pega aquí tu token")
+                        .hint_text(tr!("Pega aquí tu token", "Paste your token here"))
                         .desired_width(f32::INFINITY),
                 );
-                if ui.add(theme::primary("Quitar el botón")).clicked() {
+                if ui.add(theme::primary(tr!("Quitar el botón", "Remove the button"))).clicked() {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
                     self.message = match state.unlock(&self.dir, &self.token, now) {
-                        Ok(()) => "¡Gracias por patrocinar!".into(),
+                        Ok(()) => tr!("¡Gracias por patrocinar!", "Thanks for sponsoring!").into(),
                         Err(e) => e,
                     };
                 }
@@ -237,7 +248,7 @@ impl Panel {
             if !self.message.is_empty() {
                 ui.label(RichText::new(&self.message).color(SOFT));
             }
-            ui.button("Cerrar").clicked()
+            ui.button(tr!("Cerrar", "Close")).clicked()
         });
         if modal.inner || modal.should_close() {
             self.open = false;

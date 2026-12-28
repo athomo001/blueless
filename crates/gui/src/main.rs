@@ -7,10 +7,12 @@ mod sponsor;
 mod theme;
 mod wipe;
 
+use blueless_core::{tr, trf};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Options};
 use eframe::egui::{self, Color32, RichText};
 use penguin::{HEIGHT, Mood, Penguin, WIDTH};
@@ -18,29 +20,31 @@ use results::{Results, bytes};
 use theme::{AMBER, BLUE, GREEN, RED, SOFT, TEAL};
 
 /// Qué se busca, como el asistente de Recuva.
-const KINDS: [(&str, &[&str]); 5] = [
-    ("Todo", &[]),
-    (
-        "Fotos",
-        &[
-            "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "cr3", "nef", "bmp", "tif",
-        ],
-    ),
-    (
-        "Documentos",
-        &[
-            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "odt", "ods", "odp", "txt",
-        ],
-    ),
-    (
-        "Música",
-        &["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma"],
-    ),
-    (
-        "Vídeos",
-        &["mp4", "mov", "avi", "mkv", "webm", "3gp", "wmv", "mpg"],
-    ),
-];
+fn kinds() -> [(&'static str, &'static [&'static str]); 5] {
+    [
+        (tr!("Todo", "All"), &[]),
+        (
+            tr!("Fotos", "Photos"),
+            &[
+                "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "cr3", "nef", "bmp", "tif",
+            ],
+        ),
+        (
+            tr!("Documentos", "Documents"),
+            &[
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "odt", "ods", "odp", "txt",
+            ],
+        ),
+        (
+            tr!("Música", "Music"),
+            &["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma"],
+        ),
+        (
+            tr!("Vídeos", "Videos"),
+            &["mp4", "mov", "avi", "mkv", "webm", "3gp", "wmv", "mpg"],
+        ),
+    ]
+}
 
 /// Icono y color: el estado nunca se dice solo con color.
 fn look(state: &str) -> (&'static str, Color32) {
@@ -73,15 +77,33 @@ enum Task {
     Wipe,
 }
 
-const TASKS: [(Task, &str, &[&str]); 3] = [
-    (
-        Task::Recover,
-        "Recuperar",
-        &["Origen", "Objetivo", "Resultados"],
-    ),
-    (Task::Clone, "Clonar", &["Origen", "Destino", "Copia"]),
-    (Task::Wipe, "Borrar", &["Disco", "Borrado"]),
-];
+fn tasks() -> [(Task, &'static str, Vec<&'static str>); 3] {
+    [
+        (
+            Task::Recover,
+            tr!("Recuperar", "Recover"),
+            vec![
+                tr!("Origen", "Source"),
+                tr!("Objetivo", "Goal"),
+                tr!("Resultados", "Results"),
+            ],
+        ),
+        (
+            Task::Clone,
+            tr!("Clonar", "Clone"),
+            vec![
+                tr!("Origen", "Source"),
+                tr!("Destino", "Target"),
+                tr!("Copia", "Copy"),
+            ],
+        ),
+        (
+            Task::Wipe,
+            tr!("Borrar", "Erase"),
+            vec![tr!("Disco", "Disk"), tr!("Borrado", "Erase")],
+        ),
+    ]
+}
 
 struct App {
     screen: Screen,
@@ -111,9 +133,14 @@ struct App {
     finished: Option<Result<usize, String>>,
     copying: bool,
     mode: CopyMode,
+    /// Número de caso, operador y notas para la auditoría.
+    case: [String; 3],
     /// Disco de destino al clonar de disco a disco: (ruta, descripción).
     onto: Option<(String, String)>,
     sponsor: sponsor::Panel,
+    /// Respuesta pendiente de una consulta lenta, y lo que contestó la última.
+    asking: Option<Receiver<Vec<String>>>,
+    answer: Vec<String>,
 }
 
 fn clock(d: Duration) -> String {
@@ -162,8 +189,11 @@ impl App {
             finished: None,
             copying: false,
             mode: CopyMode::Full,
+            case: Default::default(),
             onto: None,
             sponsor: sponsor::Panel::default(),
+            asking: None,
+            answer: Vec::new(),
         }
     }
 
@@ -172,7 +202,7 @@ impl App {
         let Some((source, _)) = self.source.clone() else {
             return;
         };
-        let only = KINDS[self.kind].1;
+        let only = kinds()[self.kind].1;
         let deep = self.carve;
         let results = Results::new(source.clone(), ctx.clone());
         self.spawn(ctx, move |report| {
@@ -196,8 +226,13 @@ impl App {
             return;
         };
         if session::unsafe_destination(&source, &dest) {
-            self.warnings
-                .push("Ahí no: está en lo que quieres recuperar. Usa otro disco".into());
+            self.warnings.push(
+                tr!(
+                    "Ahí no: está en lo que quieres recuperar. Usa otro disco",
+                    "Not there: it is inside what you want to recover. Use another disk"
+                )
+                .into(),
+            );
             return;
         }
         let items = self.results.selected();
@@ -214,21 +249,21 @@ impl App {
             return;
         };
         let Some(file) = rfd::FileDialog::new()
-            .add_filter("Sesión de Blueless", &["blueless"])
+            .add_filter(tr!("Sesión de Blueless", "Blueless session"), &["blueless"])
             .set_file_name("busqueda.blueless")
             .save_file()
         else {
             return;
         };
         match session::save_session(&file, &source, self.results.items()) {
-            Ok(()) => self.status = "Sesión guardada".into(),
+            Ok(()) => self.status = tr!("Sesión guardada", "Session saved").into(),
             Err(e) => self.warnings.push(explain(e)),
         }
     }
 
     fn open_session(&mut self, ctx: &egui::Context) {
         let Some(file) = rfd::FileDialog::new()
-            .add_filter("Sesión de Blueless", &["blueless"])
+            .add_filter(tr!("Sesión de Blueless", "Blueless session"), &["blueless"])
             .pick_file()
         else {
             return;
@@ -257,7 +292,11 @@ impl App {
         (self.done, self.total) = (1, 1);
         self.took = Some(Duration::ZERO);
         self.finished = Some(Ok(0));
-        self.status = "Sesión abierta. Marca lo que quieras recuperar".into();
+        self.status = tr!(
+            "Sesión abierta. Marca lo que quieras recuperar",
+            "Session opened. Tick what you want to recover"
+        )
+        .into();
         self.screen = Screen::Scan;
     }
 
@@ -287,17 +326,20 @@ impl App {
             return;
         };
         blueless_core::resume();
+        let [number, operator, notes] = &self.case;
+        let case = format!("{number} / {operator} / {notes}");
         let (send, receive) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = session::make_image(&source, &dest, mode, &mut |phase, done, total| {
-                let _ = send.send(Message::Engine(Event::Progress {
-                    label: phase.into(),
-                    done,
-                    total,
-                }));
-                ctx.request_repaint();
-            });
+            let result =
+                session::make_image(&source, &dest, mode, &case, &mut |phase, done, total| {
+                    let _ = send.send(Message::Engine(Event::Progress {
+                        label: phase.into(),
+                        done,
+                        total,
+                    }));
+                    ctx.request_repaint();
+                });
             let _ = send.send(Message::Copied(result.map_err(explain)));
             ctx.request_repaint();
         });
@@ -308,7 +350,7 @@ impl App {
     fn follow(&mut self, engine: Receiver<Message>) {
         self.engine = Some(engine);
         self.screen = Screen::Scan;
-        self.status = "Empezando…".into();
+        self.status = tr!("Empezando…", "Starting…").into();
         (self.done, self.total) = (0, 0);
         (self.started, self.phase) = (Instant::now(), Instant::now());
         self.took = None;
@@ -351,9 +393,12 @@ impl App {
                 }
                 Message::Copied(result) => {
                     self.status = match &result {
-                        Ok(c) => format!(
+                        Ok(c) => trf!(
                             "Imagen creada. Ilegible: {} bytes.\nSHA-256: {}\nAuditoría: {}",
-                            c.lost, c.sha256, c.audit
+                            "Image created. Unreadable: {} bytes.\nSHA-256: {}\nAudit: {}",
+                            c.lost,
+                            c.sha256,
+                            c.audit
                         ),
                         Err(e) => e.clone(),
                     };
@@ -366,16 +411,27 @@ impl App {
                 }
                 Message::Finished(result) => {
                     self.status = match &result {
-                        Ok(0) if self.restoring => {
-                            "Recuperado. El detalle está en blueless-reporte.csv".into()
-                        }
+                        Ok(0) if self.restoring => tr!(
+                            "Recuperado. El detalle está en blueless-reporte.csv",
+                            "Recovered. Details are in blueless-reporte.csv"
+                        )
+                        .into(),
                         Ok(n) if self.restoring => {
-                            format!("Recuperado, con {n} elementos con problemas")
+                            trf!(
+                                "Recuperado, con {n} elementos con problemas",
+                                "Recovered, with {n} items with problems"
+                            )
                         }
-                        Ok(_) if !self.carve => {
-                            "Listo. ¿Falta algo? Repite con la búsqueda profunda".into()
-                        }
-                        Ok(_) => "Búsqueda terminada. Marca lo que quieras recuperar".into(),
+                        Ok(_) if !self.carve => tr!(
+                            "Listo. ¿Falta algo? Repite con la búsqueda profunda",
+                            "Done. Something missing? Repeat with the deep search"
+                        )
+                        .into(),
+                        Ok(_) => tr!(
+                            "Búsqueda terminada. Marca lo que quieras recuperar",
+                            "Search finished. Tick what you want to recover"
+                        )
+                        .into(),
                         Err(e) => e.clone(),
                     };
                     self.took = Some(self.started.elapsed());
@@ -399,9 +455,35 @@ impl App {
         }
     }
 
+    /// Pregunta algo lento sin congelar la ventana.
+    fn ask(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Vec<String> + Send + 'static) {
+        let (send, receive) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+            ctx.request_repaint();
+        });
+        self.answer.clear();
+        self.asking = Some(receive);
+    }
+
+    fn answer_lines(&mut self, ui: &mut egui::Ui) {
+        if let Some(receive) = &self.asking {
+            match receive.try_recv() {
+                Ok(lines) => (self.answer, self.asking) = (lines, None),
+                Err(_) => {
+                    ui.spinner();
+                }
+            }
+        }
+        for line in &self.answer {
+            ui.label(line);
+        }
+    }
+
     fn source_screen(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (task, name, _) in TASKS {
+            for (task, name, _) in tasks() {
                 let tile = egui::Button::selectable(self.task == task, name)
                     .frame_when_inactive(true)
                     .min_size([144.0, 40.0].into());
@@ -412,16 +494,25 @@ impl App {
         });
         let (title, help) = match self.task {
             Task::Recover => (
-                "¿Dónde estaban los archivos?",
-                "Blueless solo lee el origen. Para leer una unidad, ábrelo como administrador",
+                tr!("¿Dónde estaban los archivos?", "Where were the files?"),
+                tr!(
+                    "Blueless solo lee el origen. Para leer una unidad, ábrelo como administrador",
+                    "Blueless only reads the source. To read a drive, run it as administrator"
+                ),
             ),
             Task::Clone => (
-                "¿Qué quieres copiar?",
-                "Copia a un archivo de imagen. El origen solo se lee",
+                tr!("¿Qué quieres copiar?", "What do you want to copy?"),
+                tr!(
+                    "Copia a un archivo de imagen. El origen solo se lee",
+                    "Copies to an image file. The source is only read"
+                ),
             ),
             Task::Wipe => (
-                "¿Qué quieres borrar?",
-                "Destruye datos. Necesita abrirse como administrador",
+                tr!("¿Qué quieres borrar?", "What do you want to erase?"),
+                tr!(
+                    "Destruye datos. Necesita abrirse como administrador",
+                    "Destroys data. It must run as administrator"
+                ),
             ),
         };
         ui.heading(title);
@@ -429,6 +520,9 @@ impl App {
         self.mascot(ui);
         for warning in &self.warnings {
             ui.colored_label(AMBER, format!("⚠ {warning}"));
+        }
+        if self.task == Task::Clone {
+            self.answer_lines(ui);
         }
         let mut chosen = None;
         egui::ScrollArea::vertical()
@@ -440,27 +534,54 @@ impl App {
                     }
                 }
                 if self.sources.is_empty() {
-                    ui.label("No se pudieron listar los discos. Puedes abrir una imagen");
+                    ui.label(tr!(
+                        "No se pudieron listar los discos. Puedes abrir una imagen",
+                        "The disks could not be listed. You can open an image"
+                    ));
                 }
             });
         ui.horizontal(|ui| {
             if self.task != Task::Wipe
-                && ui.button("Abrir imagen de disco…").clicked()
+                && ui
+                    .button(tr!("Abrir imagen de disco…", "Open disk image…"))
+                    .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Imagen", &["img", "dd", "raw", "bin"])
-                    .add_filter("Cualquier archivo", &["*"])
+                    .add_filter(tr!("Imagen", "Image"), &["img", "dd", "raw", "bin"])
+                    .add_filter(tr!("Cualquier archivo", "Any file"), &["*"])
                     .pick_file()
             {
                 let label = path.display().to_string();
                 chosen = Some((path, label));
             }
-            if self.task == Task::Recover && ui.button("Abrir sesión guardada…").clicked() {
+            if self.task == Task::Recover
+                && ui
+                    .button(tr!("Abrir sesión guardada…", "Open saved session…"))
+                    .clicked()
+            {
                 self.open_session(ui.ctx());
             }
-            if ui.button("Actualizar lista").clicked() {
+            if self.task == Task::Clone
+                && ui
+                    .button(tr!("Comprobar una imagen…", "Check an image…"))
+                    .clicked()
+                && let Some(image) = rfd::FileDialog::new().pick_file()
+            {
+                self.ask(ui.ctx(), move || {
+                    vec![match session::verify_image(&image) {
+                        Ok(hash) => {
+                            trf!("✔ Coincide. SHA-256: {hash}", "✔ Match. SHA-256: {hash}")
+                        }
+                        Err(e) => format!("✖ {e}"),
+                    }]
+                });
+            }
+            if ui.button(tr!("Actualizar lista", "Refresh list")).clicked() {
                 self.sources = session::sources();
             }
-            if ui.button("Reabrir como administrador").clicked() {
+            if ui
+                .button(tr!("Reabrir como administrador", "Reopen as administrator"))
+                .clicked()
+            {
                 elevate(ui.ctx());
             }
         });
@@ -470,6 +591,13 @@ impl App {
             self.wipe = wipe::Wipe::default();
             self.onto = None;
             self.screen = Screen::Goal;
+            self.answer.clear();
+            self.asking = None;
+            if let (Task::Recover, Some((path, _))) = (self.task, self.source.clone()) {
+                self.ask(ui.ctx(), move || {
+                    session::diagnosis(&path).unwrap_or_else(|e| vec![explain(e)])
+                });
+            }
         }
     }
 
@@ -484,7 +612,8 @@ impl App {
             Task::Wipe => {
                 self.wipe.ui(ui, &path.to_string_lossy(), &label);
                 ui.add_space(8.0);
-                let back = ui.add_enabled(!self.wipe.busy(), egui::Button::new("Volver"));
+                let back =
+                    ui.add_enabled(!self.wipe.busy(), egui::Button::new(tr!("Volver", "Back")));
                 if back.clicked() {
                     // Lo borrado cambia la lista.
                     self.sources = session::sources();
@@ -494,13 +623,17 @@ impl App {
                 return;
             }
         }
-        ui.heading("¿Qué quieres recuperar?");
+        ui.heading(tr!(
+            "¿Qué quieres recuperar?",
+            "What do you want to recover?"
+        ));
         ui.label(RichText::new(label).color(SOFT));
+        self.answer_lines(ui);
         ui.add_space(8.0);
         theme::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                for (i, (name, _)) in KINDS.iter().enumerate() {
+                for (i, (name, _)) in kinds().iter().enumerate() {
                     let tile = egui::Button::selectable(self.kind == i, *name)
                         .frame_when_inactive(true)
                         .min_size([112.0, 48.0].into());
@@ -511,33 +644,37 @@ impl App {
             });
             ui.checkbox(
                 &mut self.carve,
-                "Búsqueda profunda: también formateos y archivos sin nombre (puede tardar horas)",
+                tr!("Búsqueda profunda: también formateos y archivos sin nombre (puede tardar horas)", "Deep search: also formatted disks and nameless files (may take hours)"),
             );
         });
         ui.label(
-            RichText::new(
+            RichText::new(tr!(
                 "Antes de empezar, ¿miraste la papelera, la nube y las versiones anteriores?",
-            )
+                "Before you start, did you check the recycle bin, the cloud and previous versions?"
+            ))
             .color(SOFT),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.add(theme::primary("Buscar")).clicked() {
+            if ui.add(theme::primary(tr!("Buscar", "Search"))).clicked() {
                 self.start(ui.ctx());
             }
-            if ui.button("Volver").clicked() {
+            if ui.button(tr!("Volver", "Back")).clicked() {
                 self.screen = Screen::Source;
             }
         });
         ui.add_space(8.0);
         ui.label(
-            RichText::new("¿El disco falla? Cópialo primero con «Clonar» y busca en la copia")
-                .color(SOFT),
+            RichText::new(tr!(
+                "¿El disco falla? Cópialo primero con «Clonar» y busca en la copia",
+                "Is the disk failing? Copy it first with «Clone» and search the copy"
+            ))
+            .color(SOFT),
         );
     }
 
     fn clone_screen(&mut self, ui: &mut egui::Ui, path: &str, label: &str) {
-        ui.heading("¿Cómo quieres la copia?");
+        ui.heading(tr!("¿Cómo quieres la copia?", "What kind of copy?"));
         ui.label(RichText::new(label).color(SOFT));
         ui.add_space(8.0);
         let busy = self.wipe.busy();
@@ -547,25 +684,51 @@ impl App {
                 for (mode, text) in [
                     (
                         CopyMode::Full,
-                        "Forense: todos los sectores, también lo borrado",
+                        tr!(
+                            "Forense: todos los sectores, también lo borrado",
+                            "Forensic: every sector, deleted data too"
+                        ),
                     ),
                     (
                         CopyMode::Compact,
-                        "Compacta: igual de completa, sin ocupar sitio con las zonas a ceros",
+                        tr!(
+                            "Compacta: igual de completa, sin ocupar sitio con las zonas a ceros",
+                            "Compact: just as complete, zero areas take no space"
+                        ),
                     ),
                     (
                         CopyMode::UsedOnly,
-                        "Solo datos en uso: NO copia lo borrado ni lo formateado",
+                        tr!(
+                            "Solo datos en uso: NO copia lo borrado ni lo formateado",
+                            "Data in use only: does NOT copy deleted or formatted data"
+                        ),
                     ),
                 ] {
                     ui.radio_value(&mut self.mode, mode, text);
                 }
             });
             ui.label(
-                RichText::new(
+                RichText::new(tr!(
                     "Junto a la imagen quedan el mapa, el SHA-256 y el registro de auditoría",
-                )
+                    "The map, the SHA-256 and the audit log are kept next to the image"
+                ))
                 .color(SOFT),
+            );
+            ui.collapsing(
+                tr!(
+                    "Datos del caso (opcional, quedan en la auditoría)",
+                    "Case details (optional, kept in the audit log)"
+                ),
+                |ui| {
+                    let hints = [
+                        tr!("Número de caso", "Case number"),
+                        tr!("Operador", "Operator"),
+                        tr!("Notas: serie, custodia…", "Notes: serial, custody…"),
+                    ];
+                    for (value, hint) in self.case.iter_mut().zip(hints) {
+                        ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+                    }
+                },
             );
         });
         ui.add_space(8.0);
@@ -573,7 +736,7 @@ impl App {
             ui.colored_label(AMBER, format!("⚠ {warning}"));
         }
         ui.horizontal(|ui| {
-            let button = theme::primary("Copiar a una imagen…");
+            let button = theme::primary(tr!("Copiar a una imagen…", "Copy to an image…"));
             if ui.add_enabled(!busy, button).clicked()
                 && let Some(dest) = rfd::FileDialog::new()
                     .set_file_name("disco.img")
@@ -581,7 +744,10 @@ impl App {
             {
                 self.copy(ui.ctx(), dest, self.mode);
             }
-            if ui.add_enabled(!busy, egui::Button::new("Volver")).clicked() {
+            if ui
+                .add_enabled(!busy, egui::Button::new(tr!("Volver", "Back")))
+                .clicked()
+            {
                 self.sources = session::sources();
                 self.wipe = wipe::Wipe::default();
                 self.screen = Screen::Source;
@@ -589,14 +755,17 @@ impl App {
         });
         ui.add_space(16.0);
         ui.label(
-            RichText::new("O de disco a disco (el destino se sobrescribe entero)")
-                .font(theme::semi(16.0)),
+            RichText::new(tr!(
+                "O de disco a disco (el destino se sobrescribe entero)",
+                "Or disk to disk (the target is overwritten completely)"
+            ))
+            .font(theme::semi(16.0)),
         );
         ui.add_enabled_ui(!busy, |ui| {
-            let chosen = self
-                .onto
-                .as_ref()
-                .map_or("Elige el disco de destino", |d| &d.1);
+            let chosen = self.onto.as_ref().map_or(
+                tr!("Elige el disco de destino", "Choose the target disk"),
+                |d| &d.1,
+            );
             egui::ComboBox::from_id_salt("destino")
                 .width(400.0)
                 .selected_text(chosen)
@@ -610,8 +779,12 @@ impl App {
         });
         let onto = self.onto.as_ref().filter(|d| d.0 != path);
         let order = onto.map(|d| wipe::clone_order(path, &d.0));
-        self.wipe
-            .run(ui, order, "Revisar y clonar…", "Sobrescribir el destino");
+        self.wipe.run(
+            ui,
+            order,
+            tr!("Revisar y clonar…", "Review and clone…"),
+            tr!("Sobrescribir el destino", "Overwrite the target"),
+        );
     }
 
     fn progress(&self) -> f32 {
@@ -628,23 +801,30 @@ impl App {
                     .desired_height(8.0)
                     .fill(BLUE),
             );
-            ui.label(format!(
+            ui.label(trf!(
                 "{}  ·  {} de {}  ·  {}",
+                "{}  ·  {} of {}  ·  {}",
                 self.status,
                 bytes(self.done),
                 bytes(self.total),
                 clock(self.took.unwrap_or_else(|| self.started.elapsed()))
             ));
-            ui.checkbox(&mut self.still, "Reducir movimiento");
+            ui.checkbox(&mut self.still, tr!("Reducir movimiento", "Reduce motion"));
         });
         if self.finished.is_none() {
             if ui
-                .button("⏹ Detener (se puede continuar después)")
+                .button(tr!(
+                    "⏹ Detener (se puede continuar después)",
+                    "⏹ Stop (you can resume later)"
+                ))
                 .clicked()
             {
                 blueless_core::stop();
             }
-        } else if ui.add(theme::primary("Empezar otra vez")).clicked() {
+        } else if ui
+            .add(theme::primary(tr!("Empezar otra vez", "Start again")))
+            .clicked()
+        {
             self.restart();
         }
     }
@@ -690,18 +870,20 @@ impl App {
                             (self.total - self.done) as f64 / speed,
                         ))
                     } else {
-                        "calculando".into()
+                        tr!("calculando", "calculating").into()
                     };
-                    ui.label(format!(
+                    ui.label(trf!(
                         "{} de {}  ·  {}/s  ·  quedan {left} en este paso",
+                        "{} of {}  ·  {}/s  ·  {left} left in this step",
                         bytes(self.done),
                         bytes(self.total),
                         bytes(speed as u64),
                     ));
                 }
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(trf!(
                         "Encontrados {} archivos ({})  ·  tiempo {}",
+                        "Found {} files ({})  ·  time {}",
                         self.results.len(),
                         bytes(self.results.total_bytes),
                         clock(self.took.unwrap_or_else(|| self.started.elapsed()))
@@ -713,19 +895,26 @@ impl App {
                 }
                 // En su propia fila: a la derecha del texto lo tapaban.
                 ui.horizontal(|ui| {
-                    let text = format!("Recuperar {count} ({})", bytes(size));
+                    let text = trf!(
+                        "Recuperar {count} ({})",
+                        "Recover {count} ({})",
+                        bytes(size)
+                    );
                     if ui
                         .add_enabled(!running && count > 0, theme::primary(&text))
-                        .on_disabled_hover_text("Marca archivos y espera o detén la búsqueda")
+                        .on_disabled_hover_text(tr!(
+                            "Marca archivos y espera o detén la búsqueda",
+                            "Tick files and wait for or stop the search"
+                        ))
                         .clicked()
                     {
                         self.restore(ui.ctx());
                     }
                     if running {
                         let label = if self.paused {
-                            "▶ Seguir"
+                            tr!("▶ Seguir", "▶ Resume")
                         } else {
-                            "⏸ Pausar"
+                            tr!("⏸ Pausar", "⏸ Pause")
                         };
                         if ui.button(label).clicked() {
                             self.paused = !self.paused;
@@ -733,29 +922,37 @@ impl App {
                             self.penguin
                                 .set(if self.paused { Mood::Sleep } else { Mood::Walk });
                         }
-                        if ui.button("⏹ Detener").clicked() {
+                        if ui.button(tr!("⏹ Detener", "⏹ Stop")).clicked() {
                             blueless_core::stop();
                             self.paused = false;
                             self.penguin.set(Mood::Walk);
                         }
                     } else {
                         if let Some(dest) = &self.dest
-                            && ui.button("Abrir la carpeta").clicked()
+                            && ui
+                                .button(tr!("Abrir la carpeta", "Open the folder"))
+                                .clicked()
                         {
                             let _ = std::process::Command::new(OPENER).arg(dest).spawn();
                         }
-                        if ui.button("Empezar otra vez").clicked() {
+                        if ui.button(tr!("Empezar otra vez", "Start again")).clicked() {
                             self.restart();
                         }
                     }
                     if ui
-                        .add_enabled(self.results.len() > 0, egui::Button::new("Guardar sesión…"))
-                        .on_hover_text("Para recuperar otro día sin volver a escanear")
+                        .add_enabled(
+                            self.results.len() > 0,
+                            egui::Button::new(tr!("Guardar sesión…", "Save session…")),
+                        )
+                        .on_hover_text(tr!(
+                            "Para recuperar otro día sin volver a escanear",
+                            "To recover another day without scanning again"
+                        ))
                         .clicked()
                     {
                         self.save_session();
                     }
-                    ui.checkbox(&mut self.still, "Reducir movimiento");
+                    ui.checkbox(&mut self.still, tr!("Reducir movimiento", "Reduce motion"));
                 });
             });
         });
@@ -782,10 +979,11 @@ impl App {
                     Screen::Scan => 2,
                 };
                 // De derecha a izquierda: se añaden al revés.
-                let steps = TASKS
-                    .iter()
+                let steps = tasks()
+                    .into_iter()
                     .find(|t| t.0 == self.task)
-                    .map_or(&[][..], |t| t.2);
+                    .map(|t| t.2)
+                    .unwrap_or_default();
                 for (i, name) in steps.iter().enumerate().rev() {
                     let text = RichText::new(format!("{}  {name}", i + 1));
                     ui.label(if i == now {
@@ -797,6 +995,12 @@ impl App {
                 }
                 ui.add_space(16.0);
                 self.sponsor.button(ui);
+                // Solo en el primer paso: lo ya encontrado no cambia de idioma.
+                let other = tr!("English", "Español");
+                if self.screen == Screen::Source && ui.button(other).clicked() {
+                    lang::set_english(!lang::english());
+                    self.sources = session::sources();
+                }
             });
         });
         self.sponsor.window(ui.ctx());
@@ -807,12 +1011,16 @@ impl App {
 
 fn explain(e: std::io::Error) -> String {
     match e.kind() {
-        std::io::ErrorKind::PermissionDenied if cfg!(windows) => {
-            "Sin permiso: cierra Blueless y ábrelo con «Ejecutar como administrador»".into()
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            "Sin permiso: pulsa «Reabrir como administrador»".into()
-        }
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => tr!(
+            "Sin permiso: cierra Blueless y ábrelo con «Ejecutar como administrador»",
+            "No permission: close Blueless and open it with «Run as administrator»"
+        )
+        .into(),
+        std::io::ErrorKind::PermissionDenied => tr!(
+            "Sin permiso: pulsa «Reabrir como administrador»",
+            "No permission: press «Reopen as administrator»"
+        )
+        .into(),
         _ => e.to_string(),
     }
 }
@@ -841,6 +1049,7 @@ fn elevate(ctx: &egui::Context) {
             "XDG_RUNTIME_DIR",
             "XDG_CURRENT_DESKTOP",
             "HOME",
+            "BLUELESS_LANG",
         ];
         let vars = keep
             .iter()
@@ -877,6 +1086,13 @@ impl eframe::App for App {
         if self.wipe.busy() && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Teclado: Escape vuelve al paso anterior.
+        if self.screen == Screen::Goal
+            && !self.wipe.busy()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.screen = Screen::Source;
         }
         if self.screen != Screen::Goal {
             let dt = ui.input(|i| i.stable_dt).min(0.05);
@@ -936,6 +1152,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    lang::detect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])

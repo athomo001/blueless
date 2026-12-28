@@ -1,5 +1,6 @@
 //! Copia a imagen de un disco que falla: primero todo lo sano, después lo dañado.
 
+use crate::tr;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -60,7 +61,11 @@ pub fn copy<W: Write + Seek>(
     while let Some((pos, stop)) = queue.pop_front() {
         if halted() {
             queue.push_front((pos, stop));
-            save("Detenido", pos, &left(&queue, &skipped, &pending))?;
+            save(
+                tr!("Detenido", "Stopped"),
+                pos,
+                &left(&queue, &skipped, &pending),
+            )?;
             return Err(io::ErrorKind::Interrupted.into());
         }
         let n = CHUNK.min(stop - pos);
@@ -87,14 +92,22 @@ pub fn copy<W: Write + Seek>(
         chunks += 1;
         if chunks.is_multiple_of(256) {
             out.flush()?;
-            save("Copiando lo sano", pos, &left(&queue, &skipped, &pending))?;
+            save(
+                tr!("Copiando lo sano", "Copying healthy areas"),
+                pos,
+                &left(&queue, &skipped, &pending),
+            )?;
         }
     }
     // Pasada 2: lo saltado, de atrás hacia delante.
     while let Some((from, stop)) = skipped.pop() {
         if halted() {
             skipped.push((from, stop));
-            save("Detenido", stop, &left(&queue, &skipped, &pending))?;
+            save(
+                tr!("Detenido", "Stopped"),
+                stop,
+                &left(&queue, &skipped, &pending),
+            )?;
             return Err(io::ErrorKind::Interrupted.into());
         }
         let at = from.max(stop.saturating_sub(CHUNK));
@@ -109,7 +122,11 @@ pub fn copy<W: Write + Seek>(
         chunks += 1;
         if chunks.is_multiple_of(256) {
             out.flush()?;
-            save("Leyendo lo saltado", at, &left(&queue, &skipped, &pending))?;
+            save(
+                tr!("Leyendo lo saltado", "Reading skipped areas"),
+                at,
+                &left(&queue, &skipped, &pending),
+            )?;
         }
     }
     // Pasada 3: dentro de cada bloque fallido, hasta el sector.
@@ -118,7 +135,7 @@ pub fn copy<W: Write + Seek>(
     for (i, &(at, n, _)) in pending.iter().enumerate() {
         if halted() {
             let rest = [&bad[..], &pending[i..]].concat();
-            save("Detenido", at, &rest)?;
+            save(tr!("Detenido", "Stopped"), at, &rest)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
         let chunk = &mut buf[..n as usize];
@@ -128,10 +145,14 @@ pub fn copy<W: Write + Seek>(
         out.flush()?;
         bad.extend(lost.into_iter().map(|(a, n)| (a, n, b'-')));
         let rest = [&bad[..], &pending[i + 1..]].concat();
-        save("Rescatando zonas dañadas", at + n, &rest)?;
+        save(
+            tr!("Rescatando zonas dañadas", "Rescuing damaged areas"),
+            at + n,
+            &rest,
+        )?;
     }
     out.flush()?;
-    save("Terminado", total, &bad)?;
+    save(tr!("Terminado", "Finished"), total, &bad)?;
     Ok(bad)
 }
 

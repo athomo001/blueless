@@ -1,6 +1,7 @@
 //! Comprueba que el contenido recuperado es un solo archivo y del tipo que dice:
 //! los trozos de dos archivos pegados rompen sus sumas de control o su estructura.
 
+use crate::tr;
 use miniz_oxide::inflate::decompress_to_vec_with_limit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +17,12 @@ pub enum Verdict {
 }
 use Verdict::{Broken, Consistent, Unknown, Verified};
 
-const NOT_THIS_TYPE: &str = "el contenido no es de este tipo";
+fn not_this_type() -> Verdict {
+    Broken(tr!(
+        "el contenido no es de este tipo",
+        "the content is not of this type"
+    ))
+}
 
 /// ¿El principio corresponde a la extensión? `None` si no se conoce la firma.
 pub fn signature(name: &str, head: &[u8]) -> Option<bool> {
@@ -61,21 +67,24 @@ pub fn check(name: &str, data: &[u8]) -> Verdict {
         Some(false) if data.starts_with(b"\xD0\xCF\x11\xE0") && ext.ends_with('x') => {
             return Unknown;
         }
-        Some(false) => return Broken(NOT_THIS_TYPE),
+        Some(false) => return not_this_type(),
         _ => {}
     }
     match ext.as_str() {
         "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "jar" | "apk" | "epub" => {
-            zip(data).unwrap_or(Broken("ZIP/Office dañado o cortado"))
+            zip(data).unwrap_or(Broken(tr!(
+                "ZIP/Office dañado o cortado",
+                "damaged or truncated ZIP/Office file"
+            )))
         }
-        "png" => png(data).unwrap_or(Broken("PNG cortado")),
+        "png" => png(data).unwrap_or(Broken(tr!("PNG cortado", "truncated PNG"))),
         "jpg" | "jpeg" => jpeg(data),
         "mp3" => mp3(data),
         "pdf" => pdf(data),
         "mp4" | "m4a" | "mov" | "heic" | "3gp" | "cr3" => boxes(data),
-        "gif" => {
-            length("gif", data).map_or(Broken("GIF cortado"), |n| trailing(&data[n..], Consistent))
-        }
+        "gif" => length("gif", data).map_or(Broken(tr!("GIF cortado", "truncated GIF")), |n| {
+            trailing(&data[n..], Consistent)
+        }),
         "ogg" | "opus" => ogg(data),
         "wav" | "avi" => riff(data),
         _ => Unknown,
@@ -132,7 +141,12 @@ fn zip(d: &[u8]) -> Option<Verdict> {
             Some(p) if p.len() == unpacked && crc32fast::hash(&p) as usize == crc => {
                 budget -= unpacked;
             }
-            Some(_) => return Some(Broken("la suma de control no cuadra: contenido mezclado")),
+            Some(_) => {
+                return Some(Broken(tr!(
+                    "la suma de control no cuadra: contenido mezclado",
+                    "checksum mismatch: mixed content"
+                )));
+            }
             None => all = false,
         }
         at += 46 + le16(d, at + 28)? + le16(d, at + 30)? + le16(d, at + 32)?;
@@ -146,7 +160,10 @@ fn png(d: &[u8]) -> Option<Verdict> {
         let len = be32(d, at)?;
         let body = d.get(at + 4..at.checked_add(8)?.checked_add(len)?)?;
         if crc32fast::hash(body) as usize != be32(d, at + 8 + len)? {
-            return Some(Broken("la suma de control no cuadra: contenido mezclado"));
+            return Some(Broken(tr!(
+                "la suma de control no cuadra: contenido mezclado",
+                "checksum mismatch: mixed content"
+            )));
         }
         at += 12 + len;
         if body.starts_with(b"IEND") {
@@ -167,14 +184,20 @@ fn trailing(rest: &[u8], good: Verdict) -> Verdict {
     .iter()
     .any(|s| rest.starts_with(s));
     if another {
-        Broken("trae otro archivo pegado detrás")
+        Broken(tr!(
+            "trae otro archivo pegado detrás",
+            "another file is stuck at the end"
+        ))
     } else {
         good
     }
 }
 
 fn jpeg(d: &[u8]) -> Verdict {
-    const BAD: Verdict = Broken("la imagen se rompe a mitad: otro contenido metido");
+    let bad: Verdict = Broken(tr!(
+        "la imagen se rompe a mitad: otro contenido metido",
+        "the image breaks halfway: other content got in"
+    ));
     let mut at = 2;
     let mut scanning = false;
     while at + 1 < d.len() {
@@ -183,7 +206,7 @@ fn jpeg(d: &[u8]) -> Verdict {
             continue;
         }
         if d[at] != 0xFF {
-            return BAD;
+            return bad;
         }
         match d[at + 1] {
             0xFF => at += 1,
@@ -195,15 +218,18 @@ fn jpeg(d: &[u8]) -> Verdict {
                 };
                 let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
                 if len < 2 {
-                    return BAD;
+                    return bad;
                 }
                 at += 2 + len;
                 scanning = m == 0xDA;
             }
-            _ => return BAD,
+            _ => return bad,
         }
     }
-    Broken("imagen cortada: no tiene final")
+    Broken(tr!(
+        "imagen cortada: no tiene final",
+        "truncated image: it has no end"
+    ))
 }
 
 /// Largo de una trama MPEG audio y los bits que no cambian dentro de una canción.
@@ -300,12 +326,15 @@ fn ogg(d: &[u8]) -> Verdict {
     while let Some(n) = ogg_page(d, at) {
         let page = &d[at..at + n];
         if le32(page, 22) != Some(ogg_crc(page) as usize) {
-            return Broken("la suma de control no cuadra: contenido mezclado");
+            return Broken(tr!(
+                "la suma de control no cuadra: contenido mezclado",
+                "checksum mismatch: mixed content"
+            ));
         }
         at += n;
     }
     match at {
-        0 => Broken(NOT_THIS_TYPE),
+        0 => not_this_type(),
         _ => trailing(&d[at..], Verified),
     }
 }
@@ -500,7 +529,10 @@ fn mp3(d: &[u8]) -> Verdict {
         frame(d, i).is_some_and(|(n, kind)| frame(d, i + n).is_some_and(|f| f.1 == kind))
     });
     let Some(first) = first else {
-        return Broken("no hay audio donde debería");
+        return Broken(tr!(
+            "no hay audio donde debería",
+            "there is no audio where it should be"
+        ));
     };
     let (len, kind) = frame(d, first).expect("trama ya leída");
     // Cabecera Xing/Info: cuántos bytes de audio debe haber.
@@ -516,13 +548,19 @@ fn mp3(d: &[u8]) -> Verdict {
     at = first;
     while let Some((n, k)) = frame(d, at) {
         if k != kind {
-            return Broken("cambia de grabación a mitad");
+            return Broken(tr!(
+                "cambia de grabación a mitad",
+                "switches to another recording halfway"
+            ));
         }
         at += n;
     }
     let audio = at.min(d.len()) - first;
     if declared.is_some_and(|n| n.abs_diff(audio) > n / 50 + 4096) {
-        return Broken("la duración no cuadra con la que declara");
+        return Broken(tr!(
+            "la duración no cuadra con la que declara",
+            "the length does not match the declared one"
+        ));
     }
     let rest = d.get(at..).unwrap_or_default();
     // Lo que puede ir detrás: etiquetas, relleno o una trama cortada.
@@ -531,14 +569,17 @@ fn mp3(d: &[u8]) -> Verdict {
     if tagged || rest.len() < len.max(512) || rest.iter().all(|&b| b == 0) {
         Consistent
     } else {
-        Broken("el audio se corta y sigue otra cosa")
+        Broken(tr!(
+            "el audio se corta y sigue otra cosa",
+            "the audio breaks off and something else follows"
+        ))
     }
 }
 
 fn pdf(d: &[u8]) -> Verdict {
     let tail = &d[d.len().saturating_sub(2048)..];
     let Some(end) = tail.windows(5).rposition(|w| w == b"%%EOF") else {
-        return Broken("PDF sin final");
+        return Broken(tr!("PDF sin final", "PDF with no end"));
     };
     let start = tail[..end]
         .windows(9)
@@ -552,7 +593,10 @@ fn pdf(d: &[u8]) -> Verdict {
     if found {
         trailing(&tail[end + 5..], Consistent)
     } else {
-        Broken("el índice del PDF no cuadra: contenido mezclado")
+        Broken(tr!(
+            "el índice del PDF no cuadra: contenido mezclado",
+            "the PDF index does not match: mixed content"
+        ))
     }
 }
 
@@ -578,7 +622,10 @@ fn boxes(d: &[u8]) -> Verdict {
     if at == d.len() {
         Consistent
     } else {
-        Broken("el vídeo o audio está cortado o mezclado")
+        Broken(tr!(
+            "el vídeo o audio está cortado o mezclado",
+            "the video or audio is truncated or mixed"
+        ))
     }
 }
 
@@ -587,7 +634,10 @@ fn riff(d: &[u8]) -> Verdict {
         Some(n) if (n + 8).abs_diff(d.len()) <= 1 => Consistent,
         // AVI de más de 1 GiB encadena varios bloques RIFF.
         Some(n) if d.get(n + 8..).is_some_and(|r| r.starts_with(b"RIFF")) => Consistent,
-        _ => Broken("el tamaño no coincide con el que declara"),
+        _ => Broken(tr!(
+            "el tamaño no coincide con el que declara",
+            "the size does not match the declared one"
+        )),
     }
 }
 

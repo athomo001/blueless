@@ -3,6 +3,7 @@
 //! que es lo que queda tras un formato rápido.
 
 use crate::ntfs::Times;
+use crate::tr;
 use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -127,7 +128,10 @@ fn runs(clusters: &[u32]) -> Data {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "no es un volumen FAT o exFAT legible",
+        tr!(
+            "no es un volumen FAT o exFAT legible",
+            "not a readable FAT or exFAT volume"
+        ),
     )
 }
 

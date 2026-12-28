@@ -131,7 +131,7 @@ def main():
         assert run.returncode in (0, 5), run.stderr
         assert digest(img) == before, "¡el origen cambió!"
         got = {p.relative_to(out).as_posix(): p for p in out.rglob("*")
-               if p.is_file() and p.name != "blueless-reporte.csv"}
+               if p.is_file() and not p.name.startswith("blueless-")}
         marks = (".dañado", ".dudoso", ".parcial", ".incompleto")
         originals = set(files.values()) | {hashlib.sha256(b"").hexdigest()}
         bad = [n for n, p in got.items() if not n.endswith(marks) and digest(p) not in originals

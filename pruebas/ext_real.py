@@ -66,7 +66,7 @@ def main():
             assert huella(imagen) == antes, "¡el origen cambió!"
             marcas = (".dañado", ".dudoso", ".parcial", ".incompleto")
             hallados = {p.relative_to(salida).as_posix(): p for p in salida.rglob("*")
-                        if p.is_file() and p.name != "blueless-reporte.csv"}
+                        if p.is_file() and not p.name.startswith("blueless-")}
             falsos = [n for n, p in hallados.items()
                       if not n.endswith(marcas) and huella(p) not in archivos.values()]
             iguales = [n for n, sha in archivos.items() if n in hallados and huella(hallados[n]) == sha]

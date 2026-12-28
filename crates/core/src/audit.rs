@@ -1,6 +1,7 @@
 //! Registro de auditoría (FO-05): solo se añade, y cada línea lleva la huella de la
 //! anterior, así que cambiar o quitar una rompe la cadena.
 
+use crate::trf;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -43,7 +44,11 @@ pub fn check(log: &str) -> io::Result<String> {
             .rsplit_once('\t')
             .filter(|(entry, hash)| link(&last, entry) == *hash);
         let Some((_, hash)) = ok else {
-            let text = format!("el registro de auditoría se alteró en la línea {}", i + 1);
+            let text = trf!(
+                "el registro de auditoría se alteró en la línea {}",
+                "the audit log was altered at line {}",
+                i + 1
+            );
             return Err(io::Error::other(text));
         };
         last = hash.into();

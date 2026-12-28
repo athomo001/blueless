@@ -158,16 +158,31 @@ fn parse_sources(json: &[u8]) -> Vec<(String, String)> {
         let gb = (size as f64 / f64::from(1 << 30) * 10.0).round() / 10.0;
         if text("type") == "disk" {
             let label = format!("Disco {path}: {} ({gb} GB)", text("model"));
-            disks.push((path.to_string(), label));
+            disks.push((path.to_string(), self::label(&label)));
         } else {
             let fs = if fs.is_empty() { "sin formato" } else { fs };
             let label = format!("Unidad {path}: {} ({fs}, {gb} GB)", text("label"));
-            volumes.push((path.to_string(), label));
+            volumes.push((path.to_string(), self::label(&label)));
         }
     }
     volumes.append(&mut disks);
     volumes.dedup();
     volumes
+}
+
+/// Las listas se arman en español; aquí se traduce la primera palabra.
+pub fn label(text: &str) -> String {
+    if !crate::lang::english() {
+        return text.into();
+    }
+    let drive = text
+        .strip_prefix("Unidad ")
+        .map(|rest| format!("Drive {rest}"));
+    let disk = || {
+        text.strip_prefix("Disco ")
+            .map(|rest| format!("Disk {rest}"))
+    };
+    drive.or_else(disk).unwrap_or_else(|| text.into())
 }
 
 /// Lo creado con `sudo` o `pkexec` se devuelve a quien lo pidió.

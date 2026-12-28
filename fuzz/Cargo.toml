@@ -1,0 +1,27 @@
+# Se ejecuta en la integración continua (necesita nightly y cargo-fuzz).
+[package]
+name = "blueless-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+blueless-core = { path = "../crates/core" }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "origen"
+path = "fuzz_targets/origen.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "contenido"
+path = "fuzz_targets/contenido.rs"
+test = false
+doc = false

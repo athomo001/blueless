@@ -1,5 +1,6 @@
 //! Clonado de disco a disco. Está aquí porque sobrescribe el destino entero.
 
+use blueless_core::{tr, trf};
 use std::fs::OpenOptions;
 use std::io::{self, Seek, Write};
 use std::process::Command;
@@ -50,18 +51,25 @@ fn transfer<W: Write + Seek>(src: &mut dyn BlockSource, out: &mut W) -> io::Resu
 
 pub fn clone(source: &str, target: &str) -> io::Result<()> {
     let mut src = ImageFile::open(source.as_ref())?;
-    let what = format!("Se copiará {source} ENCIMA de este disco. Todo lo que tiene se pierde.");
+    let what = trf!(
+        "Se copiará {source} ENCIMA de este disco. Todo lo que tiene se pierde.",
+        "{source} will be copied ON TOP of this disk. Everything on it is lost."
+    );
     let device = if cfg!(windows) {
-        let number: u32 = target
-            .parse()
-            .map_err(|_| io::Error::other("el destino es el número de un disco"))?;
+        let number: u32 = target.parse().map_err(|_| {
+            io::Error::other(tr!(
+                "el destino es el número de un disco",
+                "the target is a disk number"
+            ))
+        })?;
         let onto = disk(number)?;
         // Por número de disco, no por texto: una letra del destino también es él.
         let from = source_disk(source)?;
         if from == Some(number) {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr!(
                 "el origen y el destino son el mismo disco",
-            ));
+                "source and target are the same disk"
+            )));
         }
         fits(src.len(), onto.size)?;
         confirm(&onto, &what)?;
@@ -74,7 +82,10 @@ pub fn clone(source: &str, target: &str) -> io::Result<()> {
         let real = std::path::Path::new(source).canonicalize()?;
         let onto = std::path::Path::new(target).canonicalize()?;
         if real.starts_with(&onto) || real.to_string_lossy().starts_with(&*onto.to_string_lossy()) {
-            return Err(io::Error::other("el origen está en el disco de destino"));
+            return Err(io::Error::other(tr!(
+                "el origen está en el disco de destino",
+                "the source is on the target disk"
+            )));
         }
         let onto = onto.to_string_lossy();
         let size = ImageFile::open(onto.as_ref().as_ref())?.len();
@@ -88,7 +99,10 @@ pub fn clone(source: &str, target: &str) -> io::Result<()> {
     if !cfg!(windows) {
         run_tool(Command::new("blockdev").arg("--flushbufs").arg(&device))?;
     }
-    println!("Verificando por lectura…");
+    println!(
+        "{}",
+        tr!("Verificando por lectura…", "Verifying by reading back…")
+    );
     let result = compare(&mut src, &mut ImageFile::open(device.as_ref())?, lost);
     if cfg!(windows) {
         powershell("Update-HostStorageCache")?;
@@ -98,7 +112,10 @@ pub fn clone(source: &str, target: &str) -> io::Result<()> {
 
 fn fits(source: u64, target: u64) -> io::Result<()> {
     if target < source {
-        return Err(io::Error::other("el destino es más pequeño que el origen"));
+        return Err(io::Error::other(tr!(
+            "el destino es más pequeño que el origen",
+            "the target is smaller than the source"
+        )));
     }
     Ok(())
 }
@@ -110,7 +127,7 @@ fn source_disk(source: &str) -> io::Result<Option<u32>> {
         return n
             .parse()
             .map(Some)
-            .map_err(|_| io::Error::other("origen no válido"));
+            .map_err(|_| io::Error::other(tr!("origen no válido", "invalid source")));
     }
     let path = device.map_or_else(|| std::path::absolute(source), |d| Ok(d.into()))?;
     let letter = path.to_string_lossy().chars().next().unwrap_or(' ');
@@ -132,16 +149,18 @@ fn compare(src: &mut dyn BlockSource, dst: &mut dyn BlockSource, lost: u64) -> i
         at += n as u64;
     }
     if different > 0 {
-        return Err(io::Error::other(format!(
-            "la copia NO coincide en {different} bytes"
+        return Err(io::Error::other(trf!(
+            "la copia NO coincide en {different} bytes",
+            "the copy does NOT match in {different} bytes"
         )));
     }
     if lost > 0 {
-        return Err(io::Error::other(format!(
-            "copiado, pero {lost} bytes del origen no se pudieron leer"
+        return Err(io::Error::other(trf!(
+            "copiado, pero {lost} bytes del origen no se pudieron leer",
+            "copied, but {lost} bytes of the source could not be read"
         )));
     }
-    println!("Clonado y verificado.");
+    println!("{}", tr!("Clonado y verificado.", "Cloned and verified."));
     Ok(())
 }
 

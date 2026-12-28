@@ -5,6 +5,7 @@ pub mod carve;
 pub mod ext;
 pub mod fat;
 pub mod image;
+pub mod lang;
 pub mod linux;
 mod lznt1;
 pub mod ntfs;
@@ -106,7 +107,10 @@ fn probe_len(file: &mut (impl Read + Seek)) -> io::Result<u64> {
         })
     };
     if !readable(0) {
-        return Err(io::Error::other("no se puede leer el dispositivo"));
+        return Err(io::Error::other(tr!(
+            "no se puede leer el dispositivo",
+            "the device cannot be read"
+        )));
     }
     let (mut low, mut high) = (0, 1);
     while high < 1 << 40 && readable(high) {
@@ -134,9 +138,10 @@ impl BlockSource for ImageFile {
             .iter()
             .any(|&(at, len)| at < stop && offset < at.saturating_add(len))
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr!(
                 "tramo que no se pudo copiar del disco original",
-            ));
+                "range that could not be copied from the original disk"
+            )));
         }
         let start = offset - offset % self.align;
         let end = (offset + buf.len() as u64).next_multiple_of(self.align);
@@ -348,12 +353,24 @@ fn extended(src: &mut dyn BlockSource, base: u64, sector: u64, out: &mut Vec<Vol
 }
 
 /// Devuelve `None` si no hay una cabecera GPT utilizable para ese tamaño de sector.
-// shortcut: no comprueba CRC32 ni usa la GPT de respaldo; necesario antes de F5.
 fn gpt(src: &mut dyn BlockSource, sector: u64) -> Option<Vec<Volume>> {
-    let head = read_sector(src, sector)?;
-    if &head[0..8] != b"EFI PART" {
-        return None;
-    }
+    let signed = |b: &[u8; 512]| &b[0..8] == b"EFI PART";
+    let intact = |b: &[u8; 512]| {
+        let len = u32le(b, 12) as usize;
+        (92..=512).contains(&len) && {
+            let mut head = b[..len].to_vec();
+            head[16..20].fill(0);
+            signed(b) && crc32fast::hash(&head) == u32le(b, 16)
+        }
+    };
+    let main = read_sector(src, sector);
+    // La cabecera principal dañada se cambia por la copia del final del disco.
+    let head = main.filter(intact).or_else(|| {
+        let last = src.len().checked_sub(sector)?;
+        read_sector(src, last)
+            .filter(intact)
+            .or(main.filter(signed))
+    })?;
     let (count, size) = (u32le(&head, 80), u32le(&head, 84));
     if count > 1024 || !(128..=512).contains(&size) || !size.is_power_of_two() {
         return None;

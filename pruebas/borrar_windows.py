@@ -38,6 +38,8 @@ def borrar(*orden, respuesta=None):
 
 
 def main():
+    # La prueba busca los mensajes en español y el Windows de la integración está en inglés.
+    os.environ["BLUELESS_LANG"] = "es"
     if not os.environ.get("GITHUB_ACTIONS"):
         sys.exit("Esta prueba corre en la integración continua (Windows).")
     subprocess.run(["cargo", "build", "--quiet", "-p", "blueless-disk"], cwd=RAIZ, check=True)

@@ -190,7 +190,6 @@ Blueless funciona completo sin pagar. Si te sirvió, puedes [patrocinarlo en Git
 | `crates/cli` | Consola |
 | `crates/disk` | Borrado de discos |
 | `pruebas/` | Pruebas de punta a punta |
-| `docs/` | Plan e investigación |
 
 ```
 cargo fmt --check
@@ -203,8 +202,6 @@ python pruebas/linux_real.py  # Linux: lista de discos, destino seguro y borrado
 ```
 
 **Versiones:** cada subida de código a `main` corre las pruebas y, si pasan, publica sola una versión nueva. Los cambios que solo tocan documentación (`*.md`, `docs/`) no generan versión. El parche sube solo; para cambiar de serie (0.1, 1.0) se edita `version` en `Cargo.toml`.
-
-[Plan](docs/PLAN.md) · [Especificación](SPEC.md) · [Documentación](docs/README.md)
 
 ## Licencia
 

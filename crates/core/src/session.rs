@@ -15,6 +15,7 @@ use crate::ntfs::{self, Found, State, Times};
 use crate::validate::{self, Verdict};
 use crate::{
     BlockSource, FsKind, ImageFile, carve, diagnose, ext, fat, image, linux, rebuild, salvage,
+    title,
 };
 
 const TICK: Duration = Duration::from_millis(200);
@@ -581,7 +582,12 @@ impl Run<'_> {
                 if !options.wants(&format!("a.{}", c.ext)) {
                     return Ok(());
                 }
-                let name = format!("{:012X}.{}", c.offset, c.ext);
+                // Con título o fecha dentro, ese es el nombre; la posición lo hace único.
+                let inside = c.data.as_ref().and_then(|d| title::title(c.ext, d));
+                let name = match inside {
+                    Some(t) => safe_name(&format!("{t} [{:X}].{}", c.offset, c.ext)),
+                    None => format!("{:012X}.{}", c.offset, c.ext),
+                };
                 let mut hash = c
                     .data
                     .as_ref()
@@ -1157,7 +1163,7 @@ pub fn text_of(name: &str, data: &[u8]) -> Option<String> {
 }
 
 /// Un archivo de dentro de un ZIP, según su directorio central.
-fn member(d: &[u8], wanted: &str) -> Option<Vec<u8>> {
+pub(crate) fn member(d: &[u8], wanted: &str) -> Option<Vec<u8>> {
     let le16 = |at: usize| Some(u16::from_le_bytes(d.get(at..at + 2)?.try_into().ok()?) as usize);
     let le32 = |at: usize| Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize);
     let end = d.windows(4).rposition(|w| w == b"PK\x05\x06")?;

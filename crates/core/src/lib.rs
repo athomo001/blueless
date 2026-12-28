@@ -9,6 +9,7 @@ mod lznt1;
 pub mod ntfs;
 pub mod rebuild;
 pub mod session;
+mod title;
 pub mod validate;
 
 use std::fs::File;

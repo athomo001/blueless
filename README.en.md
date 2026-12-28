@@ -39,7 +39,7 @@ The window (GUI) is currently in Spanish only; the labels below are quoted as th
 ## What it does
 
 - **Recovers from NTFS, exFAT, FAT12/16/32 and ext2/3/4**, keeping folders and names (on ext, when the journal still holds them). On NTFS it also handles compressed files and restores the names of files that went through the Recycle Bin.
-- **Searches by content** for files that no longer have a name, for example after a format: photos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documents (PDF, old and new Word, Excel and PowerPoint, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), video (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z and SQLite databases. Videos, 7z and SQLite can be larger than 64 MiB; other types cannot.
+- **Searches by content** for files that no longer have a name, for example after a format: photos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documents (PDF, old and new Word, Excel and PowerPoint, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), video (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z and SQLite databases. Videos, 7z and SQLite can be larger than 64 MiB; other types cannot. When a file stores its title (PDF, Office, OpenDocument, MP3) or the photo date (JPEG), it gets that name.
 - **Reassembles** Office, ZIP and PNG files that are split or interleaved with music, only when checksums confirm it.
 - **Inspects every file** so that two are not delivered glued together, and writes a report with each file's state and SHA-256.
 - **Clones disks to an image**, resumable and with SHA-256: full (forensic) or only the data in use.

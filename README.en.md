@@ -6,13 +6,14 @@
 
 <p align="center"><a href="README.md">Español</a> · <b>English</b></p>
 
-<p align="center">Free and open-source deleted file recovery for Windows.<br>
+<p align="center">Free and open-source deleted file recovery for Windows and Linux.<br>
 No paywall: whatever it finds, you can recover.</p>
 
 <p align="center">
   <a href="https://github.com/athomo001/blueless/releases/latest"><img src="https://img.shields.io/github/v/release/athomo001/blueless?label=version&color=0552ff" alt="Latest version"></a>
   <a href="https://github.com/athomo001/blueless/actions/workflows/release.yml"><img src="https://github.com/athomo001/blueless/actions/workflows/release.yml/badge.svg" alt="Release status"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black" alt="64-bit Linux">
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue" alt="MIT or Apache 2.0 license"></a>
 </p>
 
@@ -65,9 +66,9 @@ Built-in preview: images, the first page of a PDF and the text of documents. Vid
 
 ## Installation
 
-The installer and portable zip of each version are in *Releases*, with their hashes in `SHA256.txt`. They are not code-signed yet, so Windows may warn you when opening them.
+On Windows, the installer and portable zip of each version are in *Releases*, with their hashes in `SHA256.txt`. They are not code-signed yet, so Windows may warn you when opening them.
 
-On Linux there are three packages:
+On Linux there are three packages, published alongside the Windows ones:
 
 ```
 sudo apt install ./blueless_*.deb        # Debian, Ubuntu, Mint
@@ -84,7 +85,9 @@ From source, with [Rust](https://rustup.rs) 1.92 or later:
 cargo build --release
 ```
 
-`target\release` will contain the window (`blueless-gui`), the console tool (`blueless`) and the disk eraser (`blueless-disk`).
+On Linux you also need the development libraries (on Debian and Ubuntu: `libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev`).
+
+`target/release` will contain the window (`blueless-gui`), the console tool (`blueless`) and the disk eraser (`blueless-disk`).
 
 ## Command line
 

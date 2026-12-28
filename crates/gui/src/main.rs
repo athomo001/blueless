@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use blueless_core::session::{self, CopyMode, Event, Options};
-use blueless_core::{lang, shadow};
+use blueless_core::{lang, luks, shadow};
 use eframe::egui::{self, Color32, RichText};
 use penguin::{HEIGHT, Mood, Penguin, WIDTH};
 use results::{Results, bytes};
@@ -109,6 +109,8 @@ struct App {
     screen: Screen,
     task: Task,
     wipe: wipe::Wipe,
+    /// La contraseña que se está tecleando para un volumen LUKS.
+    passphrase: String,
     /// Mientras haya resultados de un disco, que nada lo borre (BO-04).
     hold: session::Hold,
     sources: Vec<(String, String)>,
@@ -169,6 +171,7 @@ impl App {
             task: Task::Recover,
             wipe: wipe::Wipe::default(),
             hold: Default::default(),
+            passphrase: String::new(),
             sources: session::sources(),
             source: None,
             dest: None,
@@ -649,6 +652,28 @@ impl App {
         ));
         ui.label(RichText::new(label).color(SOFT));
         self.answer_lines(ui);
+        // Si el diagnóstico vio cifrado LUKS, se puede abrir aquí mismo.
+        let locked = self.answer.iter().any(|l| l.contains("LUKS"));
+        if locked {
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut self.passphrase)
+                    .password(true)
+                    .hint_text(tr!("Contraseña del cifrado", "Encryption passphrase"));
+                ui.add(field);
+                let open = egui::Button::new(tr!("Abrir cifrado", "Unlock"));
+                if ui.add_enabled(!self.passphrase.is_empty(), open).clicked() {
+                    luks::set_passphrase(&std::mem::take(&mut self.passphrase));
+                    // Al reintentar, el origen ya lleva el prefijo.
+                    let shown = path.display().to_string();
+                    let inner = format!("luks:{}", shown.trim_start_matches("luks:"));
+                    let opened = PathBuf::from(&inner);
+                    self.source = Some((opened.clone(), inner));
+                    self.ask(ui.ctx(), move || {
+                        session::diagnosis(&opened).unwrap_or_else(|e| vec![explain(e)])
+                    });
+                }
+            });
+        }
         ui.add_space(8.0);
         theme::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());

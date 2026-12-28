@@ -16,6 +16,7 @@ fn ending(name: &str) -> Option<(usize, &'static [u8])> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
         "jpg" | "jpeg" => Some((2, b"\xFF\xD9")),
+        "mp4" | "mov" | "m4v" => Some((8, b"moov")),
         "png" => Some((12, b"\0\0\0\0IEND\xAE\x42\x60\x82")),
         // shortcut: ZIP sin comentario final, que es lo normal en Office.
         "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "jar" | "apk" | "epub" => {
@@ -68,6 +69,13 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     };
     if mark == b"\xFF\xD9" {
         let bytes = jpeg_join(&all, f.size as usize, cluster, &mut spent)?;
+        return Some(Rebuilt {
+            bytes,
+            proven: false,
+        });
+    }
+    if mark == b"moov" {
+        let bytes = mp4_join(&all, f.size as usize, cluster, &mut spent)?;
         return Some(Rebuilt {
             bytes,
             proven: false,
@@ -161,6 +169,148 @@ fn restarts(d: &[u8]) -> Result<(), Option<usize>> {
         }
     }
     Err(Some(d.len()))
+}
+
+fn number(d: &[u8], at: usize, bytes: usize) -> Option<usize> {
+    let raw = d.get(at..at.checked_add(bytes)?)?;
+    Some(raw.iter().fold(0, |n, &b| n << 8 | usize::from(b)))
+}
+
+/// Las cajas que hay dentro de `d`, como (nombre, contenido).
+fn inside(mut d: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = number(d, 0, 4)?;
+        let (this, rest) = d.split_at_checked(size).filter(|_| size >= 8)?;
+        d = rest;
+        Some((&this[4..8], &this[8..]))
+    })
+}
+
+fn child<'a>(d: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    inside(d).find(|b| b.0 == name.as_bytes()).map(|b| b.1)
+}
+
+/// Dónde está cada fotograma, (posición, longitud, bytes del prefijo de cada unidad),
+/// según las tablas del `moov`. Solo H.264 y H.265.
+fn frames(moov: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
+    let mut out = Vec::new();
+    for (_, trak) in inside(moov).filter(|b| b.0 == b"trak") {
+        let Some(table) = child(trak, "mdia")
+            .and_then(|m| child(m, "minf"))
+            .and_then(|m| child(m, "stbl"))
+        else {
+            continue;
+        };
+        let Some((codec, entry)) = child(table, "stsd").and_then(|d| inside(d.get(8..)?).next())
+        else {
+            continue;
+        };
+        let (config, at) = match codec {
+            b"avc1" | b"avc3" => ("avcC", 4),
+            b"hvc1" | b"hev1" => ("hvcC", 21),
+            _ => continue,
+        };
+        let prefix = 1 + (child(entry.get(78..)?, config)?.get(at)? & 3) as usize;
+        let sizes = child(table, "stsz")?;
+        let (fixed, count) = (number(sizes, 4, 4)?, number(sizes, 8, 4)?);
+        let (offsets, wide) = match child(table, "stco") {
+            Some(o) => (o, 4),
+            None => (child(table, "co64")?, 8),
+        };
+        let runs = child(table, "stsc")?;
+        let mut sample = 0;
+        for chunk in 0..number(offsets, 4, 4)?.min(1 << 20) {
+            let mut at = number(offsets, 8 + wide * chunk, wide)?;
+            // Cuántos fotogramas lleva: la última entrada que no empieza más allá.
+            let per = (0..number(runs, 4, 4)?.min(1 << 16))
+                .map_while(|i| {
+                    let first = number(runs, 8 + 12 * i, 4)?;
+                    (first <= chunk + 1).then(|| number(runs, 12 + 12 * i, 4))?
+                })
+                .last()?;
+            for _ in 0..per {
+                if sample >= count || out.len() > 1 << 20 {
+                    break;
+                }
+                let len = match fixed {
+                    0 => number(sizes, 12 + 4 * sample, 4)?,
+                    n => n,
+                };
+                out.push((at, len, prefix));
+                at = at.checked_add(len)?;
+                sample += 1;
+            }
+        }
+    }
+    out.sort_unstable();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Cada fotograma se llena exactamente con sus unidades; si no, dónde falla.
+fn whole(file: &[u8], frames: &[(usize, usize, usize)]) -> Result<(), usize> {
+    for &(start, len, prefix) in frames {
+        let end = start.saturating_add(len);
+        let mut at = start;
+        while at < end {
+            let next = number(file, at, prefix)
+                .filter(|&n| n > 0)
+                .and_then(|n| at.checked_add(prefix)?.checked_add(n))
+                // El primer bit de una unidad de vídeo es siempre cero.
+                .filter(|&n| n <= end && file.get(at + prefix).is_some_and(|b| b & 0x80 == 0));
+            at = next.ok_or(at)?;
+        }
+    }
+    Ok(())
+}
+
+/// Vídeo partido en dos con el `moov` al final, como lo escriben las cámaras. Sus
+/// tablas dicen dónde cae cada fotograma; solo vale una unión que no admita otra.
+// shortcut: con fotogramas mayores que el cluster suele haber varias: no se entrega.
+fn mp4_join(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Option<Vec<u8>> {
+    let mut file = window.get(..size)?.to_vec();
+    let mut only: Option<Vec<u8>> = None;
+    for (name, _) in window.windows(4).enumerate().filter(|w| w.1 == b"moov") {
+        // La caja es la última del archivo: su longitud dice dónde estaba.
+        let Some(start) = name.checked_sub(4) else {
+            continue;
+        };
+        let Some(length) = number(window, start, 4).filter(|&l| (8..size).contains(&l)) else {
+            continue;
+        };
+        let origin = size - length;
+        let Some(shift) = start.checked_sub(origin) else {
+            continue;
+        };
+        if shift == 0 || shift % cluster != 0 || start + length > window.len() {
+            continue;
+        }
+        let Some(frames) = frames(&window[start + 8..start + length]) else {
+            continue;
+        };
+        let join = |file: &mut Vec<u8>, cut: usize| {
+            file[..cut].copy_from_slice(&window[..cut]);
+            file[cut..].copy_from_slice(&window[cut + shift..size + shift]);
+        };
+        let mut last = origin / cluster;
+        join(&mut file, last * cluster);
+        if let Err(fault) = whole(&file, &frames) {
+            last = last.min(fault.div_ceil(cluster));
+        }
+        for i in (last.saturating_sub(64).max(1)..=last).rev() {
+            join(&mut file, i * cluster);
+            *spent += size as u64;
+            if *spent > BUDGET {
+                return None;
+            }
+            if whole(&file, &frames).is_ok() {
+                match &only {
+                    Some(other) if *other != file => return None,
+                    _ => only = Some(file.clone()),
+                }
+            }
+        }
+    }
+    only
 }
 
 /// JPEG no trae sumas: solo se acepta si los marcadores cuadran y todas las uniones
@@ -423,6 +573,51 @@ mod tests {
             jpeg_join(&scattered(&plain), plain.len(), 512, &mut spent),
             None
         );
+    }
+
+    #[test]
+    fn a_video_in_two_pieces_is_joined_by_its_frame_lengths() {
+        let boxed = |name: &str, body: &[u8]| {
+            let size = (body.len() as u32 + 8).to_be_bytes();
+            [&size[..], name.as_bytes(), body].concat()
+        };
+        let word = |n: u32| n.to_be_bytes();
+        // 12 fotogramas de 300 bytes, cada uno una sola unidad.
+        let mut mdat = Vec::new();
+        for i in 0..12u8 {
+            mdat.extend(word(296));
+            mdat.push(0x65);
+            mdat.extend([i + 1; 295]);
+        }
+        let entry = [vec![0; 78], boxed("avcC", &[1, 0, 0, 0, 3])].concat();
+        let stsd = [&word(0)[..], &word(1), &boxed("avc1", &entry)].concat();
+        let stsz = [word(0), word(300), word(12)].concat();
+        let stsc = [word(0), word(1), word(1), word(12), word(1)].concat();
+        let stco = [word(0), word(1), word(24)].concat();
+        let stbl = [
+            boxed("stsd", &stsd),
+            boxed("stsz", &stsz),
+            boxed("stsc", &stsc),
+            boxed("stco", &stco),
+        ]
+        .concat();
+        let trak = boxed(
+            "trak",
+            &boxed("mdia", &boxed("minf", &boxed("stbl", &stbl))),
+        );
+        let video = [
+            boxed("ftyp", b"isom\0\0\0\0"),
+            boxed("mdat", &mdat),
+            boxed("moov", &trak),
+        ]
+        .concat();
+        let mut disk = video[..1536].to_vec();
+        disk.extend([0xEE; 512]);
+        disk.extend(&video[1536..]);
+        disk.resize(disk.len() + 4096, 0);
+        let mut spent = 0;
+        let back = mp4_join(&disk, video.len(), 512, &mut spent);
+        assert_eq!(back, Some(video));
     }
 
     #[test]

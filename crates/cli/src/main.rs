@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{ImageFile, diagnose, shadow};
+use blueless_core::{ImageFile, diagnose, luks, shadow};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
@@ -26,6 +26,7 @@ const USAGE: &str = r#"Uso:
 El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
 Varios discos de un RAID o LVM de Linux: conjunto:a.img,b.img,c.img
+Cifrado LUKS: luks:<origen> (pide la contraseña)
 --rapido mira solo la tabla de archivos."#;
 
 /// Como `println!`, pero cerrar la tubería no corta una recuperación a medias.
@@ -45,6 +46,7 @@ const USAGE_EN: &str = r#"Usage:
 The source is an image (.img/.dd), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
 Several disks of a Linux RAID or LVM: conjunto:a.img,b.img,c.img
+LUKS encryption: luks:<source> (asks for the passphrase)
 --compacta: zero areas take no space. --solo-datos: data in use only.
 --caso: case details for the audit log. --rapido: file table only."#;
 
@@ -87,6 +89,23 @@ fn main() -> ExitCode {
     {
         session_file = Some(args.remove(i + 1));
         args.remove(i);
+    }
+    // Por la entrada estándar y no como argumento: que no quede en la lista de procesos.
+    if args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("luks:"))
+    {
+        eprintln!(
+            "{}",
+            tr!(
+                "Contraseña (se verá al escribirla):",
+                "Passphrase (it will show as you type):"
+            )
+        );
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_ok() {
+            luks::set_passphrase(line.trim_end_matches(['\r', '\n']));
+        }
     }
     let path = |i: usize| Path::new(&args[i]);
     let result = match args

@@ -10,6 +10,7 @@ pub mod hfs;
 pub mod image;
 pub mod lang;
 pub mod linux;
+pub mod luks;
 mod lznt1;
 pub mod ntfs;
 mod pool;
@@ -68,6 +69,9 @@ pub trait BlockSource {
 
 /// Varios discos de un RAID o LVM se nombran `conjunto:a,b,c`.
 pub fn members(path: &Path) -> Vec<std::path::PathBuf> {
+    if let Some(inner) = path.to_str().and_then(|p| p.strip_prefix("luks:")) {
+        return members(Path::new(inner));
+    }
     match path.to_str().and_then(|p| p.strip_prefix("conjunto:")) {
         Some(list) => list.split(',').map(Into::into).collect(),
         None => vec![path.into()],
@@ -83,12 +87,22 @@ pub struct ImageFile {
     /// Tramos que el mapa `<imagen>.map` declara no leídos.
     bad: Vec<(u64, u64)>,
     /// Si el origen son varios discos, se lee de ellos y no de `file`.
-    set: Option<Box<pool::Set>>,
+    set: Option<Box<dyn BlockSource>>,
 }
 
 impl ImageFile {
     pub fn open(path: &Path) -> io::Result<Self> {
         let several = members(path);
+        if let Some(inner) = path.to_str().and_then(|p| p.strip_prefix("luks:")) {
+            let opened = luks::Opened::new(Box::new(Self::open(Path::new(inner))?))?;
+            return Ok(Self {
+                file: File::open(&several[0])?,
+                len: opened.len(),
+                align: 1,
+                bad: Vec::new(),
+                set: Some(Box::new(opened)),
+            });
+        }
         if path.to_string_lossy().starts_with("conjunto:") {
             let opened = several
                 .iter()
@@ -200,7 +214,7 @@ impl BlockSource for ImageFile {
         Ok(())
     }
     fn parts(&self) -> Option<Vec<(u64, u64)>> {
-        self.set.as_ref()?.parts.clone()
+        self.set.as_ref()?.parts()
     }
 }
 

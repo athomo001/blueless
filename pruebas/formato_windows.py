@@ -56,7 +56,10 @@ def huella(datos):
 
 
 def recuperar(destino, originales):
-    """Cuántos salen idénticos, y cuántos de ellos además con su ruta."""
+    """Cuántos salen idénticos, cuántos además con su nombre y cuántos con su ruta.
+
+    Tras un formato, la carpeta de primer nivel estaba en la raíz borrada: por eso
+    el nombre y la ruta se miden aparte."""
     r = subprocess.run([BLUELESS, "recover", rf"\\.\{LETRA}:", destino], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     assert r.returncode in (0, 5), f"{r.returncode}\n{r.stdout}\n{r.stderr}"
@@ -65,7 +68,10 @@ def recuperar(destino, originales):
     contenidos = set(hallados.values())
     identicos = sum(huella(d) in contenidos for d in originales.values())
     con_ruta = sum(hallados.get(nombre) == huella(d) for nombre, d in originales.items())
-    return identicos, con_ruta
+    nombrados = {(p.rsplit("/", 1)[-1], h) for p, h in hallados.items()}
+    con_nombre = sum((n.rsplit("/", 1)[-1], huella(d)) in nombrados for n, d in originales.items())
+    print(f"{destino.name}: {sorted(hallados)[:6]}")
+    return identicos, con_nombre, con_ruta
 
 
 def escribir(originales):
@@ -90,7 +96,7 @@ def main():
     subprocess.run(["fsutil", "behavior", "set", "DisableDeleteNotify", "1"], check=True)
     originales = archivos()
     total = len(originales)
-    filas = ["| Sistema | Caso | Idénticos | Con su ruta |", "|---|---|---|---|"]
+    filas = ["| Sistema | Caso | Idénticos | Con su nombre | Con su ruta |", "|---|---|---|---|---|"]
     fallos = []
     with tempfile.TemporaryDirectory(prefix="blueless-formato-", ignore_cleanup_errors=True) as temporal:
         trabajo = Path(temporal)
@@ -103,8 +109,8 @@ def main():
                 for nombre in originales:
                     Path(f"{LETRA}:/{nombre}").unlink()
                 powershell(f"Write-VolumeCache -DriveLetter {LETRA}")
-                n, ruta = recuperar(trabajo / f"{sistema}-borrado", originales)
-                filas.append(f"| {sistema} | borrado | {n}/{total} | {ruta}/{total} |")
+                n, nombre, ruta = recuperar(trabajo / f"{sistema}-borrado", originales)
+                filas.append(f"| {sistema} | borrado | {n}/{total} | {nombre}/{total} | {ruta}/{total} |")
                 if n != total:
                     fallos.append(f"{sistema} borrado: {n}/{total}")
 
@@ -114,8 +120,8 @@ def main():
                     formatear(sistema, "4096")
                     escribir(originales)
                     formatear(sistema, cluster)
-                    n, ruta = recuperar(trabajo / f"{sistema}-{cluster}", originales)
-                    filas.append(f"| {sistema} | {caso} | {n}/{total} | {ruta}/{total} |")
+                    n, nombre, ruta = recuperar(trabajo / f"{sistema}-{cluster}", originales)
+                    filas.append(f"| {sistema} | {caso} | {n}/{total} | {nombre}/{total} | {ruta}/{total} |")
             finally:
                 diskpart(f'select vdisk file="{disco}"', "detach vdisk")
     tabla = "\n".join(filas)

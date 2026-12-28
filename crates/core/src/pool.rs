@@ -188,7 +188,7 @@ pub(crate) struct Set {
     members: Vec<Box<dyn BlockSource>>,
     pieces: Vec<Piece>,
     /// Los volúmenes lógicos, si el conjunto es LVM.
-    pub(crate) parts: Option<Vec<(u64, u64)>>,
+    parts: Option<Vec<(u64, u64)>>,
 }
 
 fn bad_set(why: &str) -> io::Error {
@@ -415,8 +415,14 @@ impl Set {
             parts: Some(parts),
         })
     }
+}
 
-    pub(crate) fn len(&self) -> u64 {
+impl BlockSource for Set {
+    fn parts(&self) -> Option<Vec<(u64, u64)>> {
+        self.parts.clone()
+    }
+
+    fn len(&self) -> u64 {
         self.pieces
             .iter()
             .map(|p| p.from + p.len)
@@ -424,7 +430,7 @@ impl Set {
             .unwrap_or(0)
     }
 
-    pub(crate) fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
             let i = self.pieces.partition_point(|p| p.from + p.len <= offset);
             let piece = self

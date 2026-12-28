@@ -1481,16 +1481,6 @@ pub fn restore(
     Ok(run.failed)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Stored<'a> {
-    version: u32,
-    source: PathBuf,
-    /// Tamaño y huella del principio del origen: que no se abra sobre otro disco.
-    len: u64,
-    print: String,
-    items: std::borrow::Cow<'a, [Item]>,
-}
-
 fn identity(source: &Path) -> io::Result<(u64, String)> {
     let mut img = ImageFile::open(source)?;
     let mut head = vec![0; img.len().min(1 << 20) as usize];
@@ -1508,43 +1498,119 @@ pub fn save_session(file: &Path, source: &Path, items: &[Item]) -> io::Result<()
         )));
     }
     let (len, print) = identity(source)?;
-    let stored = Stored {
-        version: 1,
-        source: source.into(),
-        len,
-        print,
-        items: items.into(),
-    };
     // Primero aparte: un corte no debe destrozar la sesión anterior.
     let mut temp = file.as_os_str().to_owned();
     temp.push(".tmp");
-    let mut out = io::BufWriter::new(File::create(&temp)?);
-    serde_json::to_writer(&mut out, &stored)?;
-    out.into_inner()?.sync_all()?;
-    linux::give_back(Path::new(&temp));
+    let temp = PathBuf::from(temp);
+    match fs::remove_file(&temp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    store(&temp, source, len, &print, items).map_err(io::Error::other)?;
+    File::options().write(true).open(&temp)?.sync_all()?;
+    linux::give_back(&temp);
     fs::rename(&temp, file)
+}
+
+fn store(
+    file: &Path,
+    source: &Path,
+    len: u64,
+    print: &str,
+    items: &[Item],
+) -> rusqlite::Result<()> {
+    let mut db = rusqlite::Connection::open(file)?;
+    let all = db.transaction()?;
+    all.execute_batch(
+        "CREATE TABLE source(version INTEGER, path TEXT, size INTEGER, fingerprint TEXT);
+         CREATE TABLE finding(id INTEGER PRIMARY KEY, path TEXT, size INTEGER, state TEXT,
+                              note TEXT, sha256 TEXT, origin TEXT);",
+    )?;
+    all.execute(
+        "INSERT INTO source VALUES (1, ?1, ?2, ?3)",
+        (source.to_string_lossy(), len as i64, print),
+    )?;
+    {
+        let mut add = all.prepare(
+            "INSERT INTO finding(path, size, state, note, sha256, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for i in items {
+            let origin = serde_json::to_string(&i.from)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            add.execute((&i.path, i.size as i64, i.state, &i.note, &i.sha256, origin))?;
+        }
+    }
+    all.commit()
+}
+
+type Loaded = (u32, PathBuf, u64, String, Vec<Item>);
+
+/// La sesión es un archivo ajeno: se abre de solo lectura y sin confiar en su esquema.
+fn stored(file: &Path) -> rusqlite::Result<Loaded> {
+    let db =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    let (version, path, len, print) = db.query_row(
+        "SELECT version, path, size, fingerprint FROM source",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let mut query =
+        db.prepare("SELECT path, size, state, note, sha256, origin FROM finding ORDER BY id")?;
+    let items = query
+        .query_map([], |r| {
+            let state: String = r.get(2)?;
+            let origin: String = r.get(5)?;
+            let bad = |column| {
+                rusqlite::Error::InvalidColumnType(column, "?".into(), rusqlite::types::Type::Text)
+            };
+            Ok(Item {
+                path: r.get(0)?,
+                size: r.get::<_, i64>(1)? as u64,
+                state: STATES
+                    .into_iter()
+                    .find(|s| *s == state)
+                    .ok_or_else(|| bad(2))?,
+                note: r.get(3)?,
+                sha256: r.get(4)?,
+                from: serde_json::from_str(&origin).map_err(|_| bad(5))?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((version, path.into(), len as u64, print, items))
 }
 
 /// Devuelve el origen y lo que se había encontrado en él.
 pub fn load_session(file: &Path) -> io::Result<(PathBuf, Vec<Item>)> {
-    let stored: Stored = serde_json::from_reader(io::BufReader::new(File::open(file)?))?;
-    let sane = |i: &Item| match &i.from {
-        Origin::Entry(f) => f.sane(),
-        Origin::Raw { offset, len } => offset.checked_add(*len).is_some_and(|e| e <= stored.len),
-    };
-    if stored.version != 1 || !stored.items.iter().all(sane) {
-        return Err(io::Error::other(tr!(
+    let damaged = || {
+        io::Error::other(tr!(
             "sesión dañada o de otra versión",
             "damaged session or from another version"
-        )));
+        ))
+    };
+    let (version, source, len, print, items) = stored(file).map_err(|_| damaged())?;
+    let sane = |i: &Item| match &i.from {
+        Origin::Entry(f) => f.sane(),
+        Origin::Raw { offset, len: n } => offset.checked_add(*n).is_some_and(|e| e <= len),
+    };
+    if version != 1 || !items.iter().all(sane) {
+        return Err(damaged());
     }
-    if identity(&stored.source)? != (stored.len, stored.print) {
+    if identity(&source)? != (len, print) {
         return Err(io::Error::other(tr!(
             "el origen ya no es el mismo que cuando se guardó la sesión",
             "the source is no longer the same as when the session was saved"
         )));
     }
-    Ok((stored.source, stored.items.into_owned()))
+    Ok((source, items))
 }
 
 /// Texto legible de un documento, para la vista previa.

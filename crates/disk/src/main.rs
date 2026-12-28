@@ -244,7 +244,16 @@ fn format_volume(target: &str, secure: bool) -> io::Result<()> {
     command.arg(if secure { "/P:1" } else { "/Q" });
     // Ya se confirmó arriba: que `format` no vuelva a preguntar (etiqueta, desmontar).
     command.args(["/V:BLUELESS", "/X", "/Y"]);
-    run_tool(&mut command)
+    run_tool(&mut command).map_err(|e| {
+        if !secure {
+            return e;
+        }
+        // Windows no hace el formato completo en discos de aprovisionamiento delgado.
+        io::Error::other(trf!(
+            "{e}. Si Windows dice que el volumen tiene aprovisionamiento delgado, usa «ceros» sobre el disco entero.",
+            "{e}. If Windows says the volume is thinly provisioned, use «ceros» on the whole disk."
+        ))
+    })
 }
 
 /// BO-05: se relee todo y se informa de lo que no quedó a cero.

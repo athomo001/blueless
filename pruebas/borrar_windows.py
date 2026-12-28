@@ -45,7 +45,7 @@ def main():
     subprocess.run(["cargo", "build", "--quiet", "-p", "blueless-disk"], cwd=RAIZ, check=True)
     with tempfile.TemporaryDirectory(prefix="blueless-borrar-", ignore_cleanup_errors=True) as temporal:
         disco = Path(temporal) / "disco.vhdx"
-        diskpart(f'create vdisk file="{disco}" maximum=256 type=expandable', "attach vdisk",
+        diskpart(f'create vdisk file="{disco}" maximum=256 type=fixed', "attach vdisk",
                  "create partition primary", "format fs=ntfs quick", "assign letter=R")
         try:
             numero = powershell("(Get-Partition -DriveLetter R).DiskNumber")

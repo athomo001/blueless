@@ -4,7 +4,7 @@
 
 use crate::ntfs::Times;
 use crate::tr;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -555,7 +555,9 @@ impl Walk<'_> {
         let cluster = self.v.heap.cluster;
         let volume = start - self.heap_offset;
         let mut dots = Vec::new(); // FAT: (posición, cluster propio, padre)
-        let mut sets = Vec::new(); // exFAT: clusters que empiezan por un conjunto válido
+        let mut sets = Vec::new(); // exFAT: posiciones que empiezan por un conjunto
+        let mut files = Vec::new(); // exFAT: (nombre, primer cluster) de lo visto en ellos
+        let mut heads = Vec::new(); // exFAT: (posición, comienzo) de lo que parece un archivo
         let mut buf = vec![0; 1 << 20];
         let mut pos = 0;
         while pos < size && !crate::halted() {
@@ -569,18 +571,36 @@ impl Walk<'_> {
                         let n = |e: &[u8]| u32::from(u16le(e, 20)) << 16 | u32::from(u16le(e, 26));
                         dots.push((pos + at as u64, n(&s[..32]), n(&s[32..64])));
                     }
-                } else if s[0] | 0x80 == 0x85
-                    && let Some(rel) = (pos + at as u64).checked_sub(self.heap_offset)
-                    && rel % cluster == 0
+                } else if s[0] | 0x80 == 0x85 {
+                    sets.push(pos + at as u64);
+                    if files.len() < 256 {
+                        let near = &buf[at..take.min(at + 4096)];
+                        files.extend(
+                            exfat_entries(near)
+                                .into_iter()
+                                .filter(|e| !e.folder && e.size > 0 && e.first >= 2)
+                                .map(|e| (e.name, e.first)),
+                        );
+                    }
+                } else if heads.len() < 4096
+                    && ["a.jpg", "a.png", "a.pdf", "a.zip"]
+                        .iter()
+                        .any(|n| signature(n, &s[..16]) == Some(true))
                 {
-                    sets.push((rel / cluster) as u32 + 2);
+                    let head: [u8; 16] = s[..16].try_into().expect("un sector");
+                    heads.push((pos + at as u64, head));
                 }
             }
             pos += take as u64;
             progress(pos, size);
         }
 
-        if let Some(old) = old_geometry(&dots, cluster, self.heap_offset) {
+        let old = if self.v.bits < 64 {
+            old_geometry(&dots, cluster, self.heap_offset)
+        } else {
+            old_by_content(&files, &heads, cluster, self.heap_offset)
+        };
+        if let Some(old) = old {
             // El formato nuevo cambió la disposición: se usa la de las carpetas viejas.
             (self.v.heap.cluster, self.heap_offset) = old;
             self.v.heap.start = volume + self.heap_offset;
@@ -588,6 +608,7 @@ impl Walk<'_> {
             let count = self.v.heap.size / self.v.heap.cluster;
             self.v.end = count.min(0x0FFF_FFF5) as u32 + 2;
             self.v.fat.clear(); // la FAT actual no habla de estos clusters
+            self.v.bitmap.clear(); // ni el mapa de ocupación
             self.seen.clear();
             self.listed.clear();
             self.old = true;
@@ -597,6 +618,14 @@ impl Walk<'_> {
             v.valid(n) && p == offset + u64::from(n - 2) * v.heap.cluster
         };
         dots.retain(|d| here(&self.v, self.heap_offset, d));
+        // Ya con la disposición buena: en qué cluster cae cada conjunto.
+        let (heap, cluster) = (self.heap_offset, self.v.heap.cluster);
+        let sets: Vec<u32> = sets
+            .iter()
+            .filter_map(|p| p.checked_sub(heap))
+            .filter(|rel| rel % cluster == 0)
+            .filter_map(|rel| u32::try_from(rel / cluster + 2).ok())
+            .collect();
         let orphans: HashSet<u32> = dots
             .iter()
             .map(|d| d.1)
@@ -697,6 +726,35 @@ fn old_geometry(dots: &[(u64, u32, u32)], cluster: u64, heap: u64) -> Option<(u6
         }
     }
     best.1
+}
+
+/// exFAT no escribe en sus carpetas su propio cluster: el tamaño y el inicio de
+/// datos anteriores se votan con la posición de archivos cuya firma coincide con su
+/// nombre. Solo cambia la disposición si al menos tres coinciden y ganan a la actual.
+fn old_by_content(
+    files: &[(String, u32)],
+    heads: &[(u64, [u8; 16])],
+    cluster: u64,
+    heap: u64,
+) -> Option<(u64, u64)> {
+    let mut votes: HashMap<(u64, u64), usize> = HashMap::new();
+    for (name, first) in files {
+        let fits = heads.iter().filter(|h| signature(name, &h.1) == Some(true));
+        for &(at, _) in fits {
+            for shift in 9..=20 {
+                let c = 1u64 << shift;
+                if let Some(h) = at.checked_sub(u64::from(first - 2) * c) {
+                    *votes.entry((c, h)).or_default() += 1;
+                }
+            }
+        }
+    }
+    let now = votes.get(&(cluster, heap)).copied().unwrap_or(0);
+    // A igualdad, siempre la misma: el resultado no puede depender del azar.
+    let (best, count) = votes
+        .into_iter()
+        .max_by_key(|&(layout, n)| (n, std::cmp::Reverse(layout)))?;
+    (count >= 3 && count > now).then_some(best)
 }
 
 /// exFAT: el mapa de espacio libre está descrito en la raíz (entrada 0x81).
@@ -936,6 +994,24 @@ pub(crate) mod tests {
         let len = src.len();
         let found = scan(&mut src, 0, len, &mut |_, _| {}).unwrap().found;
         assert_eq!(crate::rebuild::rebuild(&mut src, &found[0], &[]), Some(doc));
+    }
+
+    #[test]
+    fn a_previous_exfat_layout_is_voted_by_the_content() {
+        let mut jpg = [0; 16];
+        jpg[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        let files: Vec<_> = [5u32, 9, 30].map(|c| (format!("{c}.jpg"), c)).to_vec();
+        // Antes: clusters de 8 KiB y datos a partir de 1 MiB.
+        let heads: Vec<_> = files
+            .iter()
+            .map(|f| ((1 << 20) + u64::from(f.1 - 2) * 8192, jpg))
+            .collect();
+        assert_eq!(
+            old_by_content(&files, &heads, 4096, 2 << 20),
+            Some((8192, 1 << 20))
+        );
+        assert_eq!(old_by_content(&files, &heads, 8192, 1 << 20), None);
+        assert_eq!(old_by_content(&files[..2], &heads, 4096, 0), None);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Options};
+use blueless_core::{lang, shadow};
 use eframe::egui::{self, Color32, RichText};
 use penguin::{HEIGHT, Mood, Penguin, WIDTH};
 use results::{Results, bytes};
@@ -658,6 +658,26 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add(theme::primary(tr!("Buscar", "Search"))).clicked() {
                 self.start(ui.ctx());
+            }
+            // Solo las unidades de Windows tienen instantáneas.
+            let drive = path.to_string_lossy();
+            let drive = drive.strip_prefix(r"\\.\").filter(|d| d.ends_with(':'));
+            if let Some(drive) = drive {
+                let button = egui::Button::new(tr!("Versiones anteriores…", "Previous versions…"));
+                if ui.add_enabled(self.asking.is_none(), button).clicked()
+                    && let Some(dest) = rfd::FileDialog::new().pick_folder()
+                {
+                    let drive = drive.to_string();
+                    self.ask(ui.ctx(), move || {
+                        match shadow::recover(&drive, &dest, &mut |_| {}) {
+                            Ok((copied, failed)) => vec![trf!(
+                                "Recuperados {copied} archivos de las instantáneas; {failed} no se pudieron leer.",
+                                "Recovered {copied} files from snapshots; {failed} could not be read."
+                            )],
+                            Err(e) => vec![e.to_string()],
+                        }
+                    });
+                }
             }
             if ui.button(tr!("Volver", "Back")).clicked() {
                 self.screen = Screen::Source;

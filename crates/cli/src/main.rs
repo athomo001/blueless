@@ -6,9 +6,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use blueless_core::lang;
-use blueless_core::session::{self, CopyMode, Event, Options};
+use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{ImageFile, diagnose};
+use blueless_core::{ImageFile, diagnose, shadow};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
@@ -17,8 +17,11 @@ const USAGE: &str = r#"Uso:
                                              (copiar primero un disco que falla; reanudable)
   blueless hash     <archivo>                (SHA-256)
   blueless verify   <destino.img>            (¿sigue igual que al copiarla?)
-  blueless scan     <origen> [--rapido]
+  blueless scan     <origen> [--rapido] [--tipos jpg,pdf]
   blueless recover  <origen> <carpeta> [--rapido]
+  blueless show     <sesion> [texto]         (lo que encontró un `scan --sesion <sesion>`)
+  blueless restore  <sesion> <carpeta> [texto]  (lo recupera sin volver a buscar)
+  blueless versiones E: <carpeta>            (Windows: desde las instantáneas; administrador)
   blueless check    <archivo>                (¿está íntegro o mezclado?)
 El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
@@ -32,8 +35,11 @@ const USAGE_EN: &str = r#"Usage:
                                              (copy a failing disk first; resumable)
   blueless hash     <file>                   (SHA-256)
   blueless verify   <target.img>             (is it still as copied?)
-  blueless scan     <source> [--rapido]
+  blueless scan     <source> [--rapido] [--tipos jpg,pdf]
   blueless recover  <source> <folder> [--rapido]
+  blueless show     <session> [text]         (what a `scan --sesion <session>` found)
+  blueless restore  <session> <folder> [text]   (recovers it without searching again)
+  blueless versiones E: <folder>             (Windows: from snapshots; administrator)
   blueless check    <file>                   (is it intact or mixed?)
 The source is an image (.img/.dd), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
@@ -64,6 +70,22 @@ fn main() -> ExitCode {
         case = args.remove(i + 1).to_string_lossy().into_owned();
         args.remove(i);
     }
+    let mut types = String::new();
+    if let Some(i) = args.iter().position(|a| a == "--tipos")
+        && i + 1 < args.len()
+    {
+        types = args.remove(i + 1).to_string_lossy().to_ascii_lowercase();
+        args.remove(i);
+    }
+    let types: Vec<&str> = types.split(',').filter(|t| !t.is_empty()).collect();
+    // `--sesion <archivo>`: dónde dejar lo que encuentre `scan`.
+    let mut session_file = None;
+    if let Some(i) = args.iter().position(|a| a == "--sesion")
+        && i + 1 < args.len()
+    {
+        session_file = Some(args.remove(i + 1));
+        args.remove(i);
+    }
     let path = |i: usize| Path::new(&args[i]);
     let result = match args
         .iter()
@@ -78,7 +100,25 @@ fn main() -> ExitCode {
             Ok(0)
         }
         [Some("diagnose"), _] => show_layout(path(1)),
-        [Some("scan"), _] => run(path(1), None, !quick),
+        [Some("scan"), _] => {
+            let mut items = Vec::new();
+            run(path(1), None, !quick, &types, &mut items).and_then(|failed| {
+                if let Some(file) = &session_file {
+                    session::save_session(Path::new(file), path(1), &items)?;
+                }
+                Ok(failed)
+            })
+        }
+        [Some("show"), _] => show_session(path(1), ""),
+        [Some("show"), _, Some(text)] => show_session(path(1), text),
+        [Some("restore"), _, _] => restore(path(1), path(2), ""),
+        [Some("restore"), _, _, Some(text)] => restore(path(1), path(2), text),
+        [Some("versiones"), Some(drive), _] => {
+            shadow::recover(drive, path(2), &mut |line| say!("{line}")).map(|(copied, failed)| {
+                say!("{}", trf!("{copied} archivos", "{copied} files"));
+                failed
+            })
+        }
         [Some("check"), _] => check_file(path(1)),
         [Some("hash"), _] => session::sha256(path(1)).map(|h| {
             say!("{h}");
@@ -103,7 +143,7 @@ fn main() -> ExitCode {
             if *command == "image" {
                 make_image(source, dest, mode, &case)
             } else {
-                run(source, Some(dest), !quick)
+                run(source, Some(dest), !quick, &types, &mut Vec::new())
             }
         }
         _ => {
@@ -204,13 +244,51 @@ fn show_layout(path: &Path) -> io::Result<usize> {
     Ok(0)
 }
 
-fn run(source: &Path, dest: Option<&Path>, carve: bool) -> io::Result<usize> {
+fn line(f: &Item) {
+    let state = lang::state_label(f.state);
+    say!("{state:<14}{:>12}  {}", f.size, printable(&f.path));
+    if !f.note.is_empty() {
+        say!("              {}", printable(&f.note));
+    }
+}
+
+/// El origen de la sesión y lo que en ella contiene `text` en su ruta.
+fn session_items(file: &Path, text: &str) -> io::Result<(std::path::PathBuf, Vec<Item>)> {
+    let (source, mut items) = session::load_session(file)?;
+    let text = text.to_lowercase();
+    items.retain(|i| i.path.to_lowercase().contains(&text));
+    Ok((source, items))
+}
+
+fn show_session(file: &Path, text: &str) -> io::Result<usize> {
+    let (_, items) = session_items(file, text)?;
+    items.iter().for_each(line);
+    let count = items.len();
+    say!("{}", trf!("{count} archivos", "{count} files"));
+    Ok(0)
+}
+
+fn restore(file: &Path, dest: &Path, text: &str) -> io::Result<usize> {
+    let (source, items) = session_items(file, text)?;
+    session::restore(&source, &items, dest, &mut |event| match event {
+        Event::File(f) => line(&f),
+        Event::Warning(text) => eprintln!("{}: {text}", tr!("AVISO", "WARNING")),
+        Event::Progress { .. } => {}
+    })
+}
+
+fn run(
+    source: &Path,
+    dest: Option<&Path>,
+    carve: bool,
+    only: &[&str],
+    items: &mut Vec<Item>,
+) -> io::Result<usize> {
     let mut shown = false;
-    let mut count = 0;
     let options = Options {
         dest,
         deep: carve,
-        only: &[],
+        only,
     };
     let failed = session::recover(source, options, &mut |event| {
         if shown && !matches!(event, Event::Progress { .. }) {
@@ -224,18 +302,15 @@ fn run(source: &Path, dest: Option<&Path>, carve: bool) -> io::Result<usize> {
             }
             Event::Warning(text) => eprintln!("{}: {text}", tr!("AVISO", "WARNING")),
             Event::File(f) => {
-                count += 1;
-                let state = lang::state_label(f.state);
-                say!("{state:<14}{:>12}  {}", f.size, printable(&f.path));
-                if !f.note.is_empty() {
-                    say!("              {}", printable(&f.note));
-                }
+                line(&f);
+                items.push(f);
             }
         }
     })?;
     if shown {
         eprintln!();
     }
+    let count = items.len();
     say!("{}", trf!("{count} archivos", "{count} files"));
     Ok(failed)
 }

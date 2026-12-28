@@ -1,6 +1,6 @@
 //! Una sesión de recuperación completa, la misma para la consola y la ventana.
 
-use crate::{tr, trf};
+use crate::{lost_volumes, tr, trf};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -224,7 +224,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// Salida de una consulta de PowerShell de solo lectura, una línea por elemento.
-fn powershell(script: &str) -> Vec<String> {
+pub(crate) fn powershell(script: &str) -> Vec<String> {
     let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}");
     let mut command = Command::new("powershell");
     command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -690,6 +690,25 @@ impl Run<'_> {
                 "Volume at {}: {why}.",
                 v.offset
             ));
+        }
+        // Tabla borrada o dañada: las particiones pueden seguir donde estaban.
+        if usable.is_empty() && !locked && self.options.deep {
+            let report = &mut *self.report;
+            usable = lost_volumes(&mut self.img, &mut |done, total| {
+                report(Event::Progress {
+                    label: tr!("Buscando particiones", "Looking for partitions").into(),
+                    done,
+                    total,
+                });
+            });
+            usable.retain(|v| v.fs.supported());
+            if !usable.is_empty() {
+                self.warn(trf!(
+                    "Sin tabla de particiones: se hallaron {} volúmenes por su arranque.",
+                    "No partition table: {} volumes found by their boot sector.",
+                    usable.len()
+                ));
+            }
         }
         if usable.is_empty() {
             if locked || !self.options.deep {

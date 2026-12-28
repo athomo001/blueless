@@ -58,8 +58,11 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     if let Some(file) = join(&all, f, cluster, back, mark, &mut spent) {
         return Some(file);
     }
-    if f.path.to_ascii_lowercase().ends_with(".png")
-        && let Some(file) = pieces(&all, f.size as usize, cluster, &mut spent)
+    let kind = match mark.len() {
+        12 => &PNG,
+        _ => &ZIP,
+    };
+    if let Some(file) = pieces(kind, &all, f.size as usize, cluster, &mut spent)
         && check(&f.path, &file) == Verdict::Verified
     {
         return Some(file);
@@ -86,30 +89,97 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
     join(&quiet.concat(), f, cluster, back, mark, &mut spent)
 }
 
-/// PNG en tres trozos o más: cada parte lleva su suma, así que cuando una falla se
-/// busca solo el salto que la arregla y se sigue (solo saltos hacia delante).
-fn pieces(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Option<Vec<u8>> {
+/// Un formato hecho de partes, cada una con su suma de control.
+struct Parts {
+    /// Dónde empieza la primera.
+    start: usize,
+    /// Bytes de cabecera que dicen dónde acaba la parte.
+    head: usize,
+    /// Fin de la parte que empieza en `at`, si su cabecera tiene sentido.
+    end: fn(&[u8], usize) -> Option<usize>,
+    intact: fn(&[u8]) -> bool,
+    /// Lo que empieza aquí ya no son partes: se terminó.
+    over: fn(&[u8]) -> bool,
+}
+
+const PNG: Parts = Parts {
+    start: 8,
+    head: 4,
+    end: |head, at| {
+        let len = u32::from_be_bytes(head.get(..4)?.try_into().ok()?) as usize;
+        at.checked_add(len)?.checked_add(12)
+    },
+    intact: |part| {
+        let Some((body, sum)) = part.get(4..).and_then(|p| p.split_last_chunk::<4>()) else {
+            return false;
+        };
+        *sum == crc32fast::hash(body).to_be_bytes()
+    },
+    over: |part| part.ends_with(b"IEND\xAE\x42\x60\x82"),
+};
+
+/// ZIP y por tanto Office: cada miembro declara su tamaño y su suma.
+// shortcut: no los que dejan el tamaño detrás de los datos (bit 3).
+const ZIP: Parts = Parts {
+    start: 0,
+    head: 30,
+    end: |head, at| {
+        let h: &[u8; 30] = head.get(..30)?.try_into().ok()?;
+        if !h.starts_with(b"PK\x03\x04") || h[6] & 8 != 0 {
+            return None;
+        }
+        let size = u32::from_le_bytes([h[18], h[19], h[20], h[21]]) as usize;
+        let name = usize::from(u16::from_le_bytes([h[26], h[27]]));
+        let extra = usize::from(u16::from_le_bytes([h[28], h[29]]));
+        at.checked_add(30 + name + extra)?.checked_add(size)
+    },
+    intact: |part| {
+        let Some(h) = part.first_chunk::<30>() else {
+            return false;
+        };
+        let name = usize::from(u16::from_le_bytes([h[26], h[27]]));
+        let extra = usize::from(u16::from_le_bytes([h[28], h[29]]));
+        let Some(data) = part.get(30 + name + extra..) else {
+            return false;
+        };
+        let sum = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
+        match h[8] {
+            0 => crc32fast::hash(data) == sum,
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, MAX_FILE as usize)
+                .is_ok_and(|out| crc32fast::hash(&out) == sum),
+            _ => false,
+        }
+    },
+    over: |part| part.starts_with(b"PK\x01\x02"),
+};
+
+/// Tres trozos o más: cuando una parte falla se busca solo el salto que la arregla
+/// y se sigue (solo saltos hacia delante).
+fn pieces(
+    kind: &Parts,
+    window: &[u8],
+    size: usize,
+    cluster: usize,
+    spent: &mut u64,
+) -> Option<Vec<u8>> {
     let mut file = window.get(..size)?.to_vec();
-    let (mut at, mut shift) = (8, 0);
-    // El largo que declara la parte en `at`, si cabe en el archivo.
-    let end_of = |part: &[u8], at: usize| {
-        let len = u32::from_be_bytes(part.get(..4)?.try_into().ok()?) as usize;
-        at.checked_add(len)?.checked_add(12).filter(|&e| e <= size)
-    };
-    let intact = |part: &[u8]| {
-        let (body, sum) = part[4..].split_at(part.len() - 8);
-        sum == crc32fast::hash(body).to_be_bytes()
-    };
-    while at + 12 <= size {
-        let end = end_of(&file[at..], at);
-        if let Some(end) = end.filter(|&e| intact(&file[at..e])) {
-            if &file[at + 4..at + 8] == b"IEND" {
+    let (mut at, mut shift) = (kind.start, 0);
+    while at < size {
+        let end = file
+            .get(at..at + kind.head)
+            .and_then(|h| (kind.end)(h, at))
+            .filter(|&e| e <= size);
+        if let Some(end) = end.filter(|&e| (kind.intact)(&file[at..e])) {
+            if (kind.over)(&file[at..end]) {
                 return Some(file);
             }
             at = end;
             continue;
         }
-        let limit = end.unwrap_or(at + 12).min(size);
+        if (kind.over)(&file[at..]) {
+            return Some(file);
+        }
+        let limit = end.unwrap_or(at + kind.head).min(size);
         let (cut, extra) = (1..).map(|n| shift + n * cluster).find_map(|to| {
             if size + to > window.len() || *spent > BUDGET {
                 return Some(None);
@@ -118,13 +188,16 @@ fn pieces(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Option
             while cut < limit {
                 // La parte tal como quedaría saltando desde `cut`.
                 let byte = |i: usize| if i < cut { file[i] } else { window[i + to] };
-                let head: Vec<u8> = (at..at + 4).map(byte).collect();
-                if let Some(end) = end_of(&head, at) {
+                let head: Vec<u8> = (at..(at + kind.head).min(size)).map(byte).collect();
+                let fits = head.len() == kind.head;
+                if let Some(end) = (kind.end)(&head, at).filter(|&e| fits && e <= size) {
                     let part: Vec<u8> = (at..end).map(byte).collect();
                     *spent += part.len() as u64;
-                    if intact(&part) {
+                    if (kind.intact)(&part) {
                         return Some(Some((cut, to)));
                     }
+                } else if (kind.over)(&head) {
+                    return Some(Some((cut, to)));
                 }
                 cut += cluster;
             }
@@ -200,7 +273,34 @@ mod tests {
         }
         disk.resize(disk.len() + 4096, 0);
         let mut spent = 0;
-        assert_eq!(pieces(&disk, png.len(), 512, &mut spent), Some(png));
-        assert_eq!(pieces(&[0xEE; 4096], 2000, 512, &mut spent), None);
+        assert_eq!(pieces(&PNG, &disk, png.len(), 512, &mut spent), Some(png));
+        assert_eq!(pieces(&PNG, &[0xEE; 4096], 2000, 512, &mut spent), None);
+    }
+
+    #[test]
+    fn a_zip_in_several_pieces_is_put_back_together() {
+        let mut zip = Vec::new();
+        for name in [b"a", b"b", b"c"] {
+            let data = [name[0]; 900];
+            zip.extend(b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0");
+            zip.extend(crc32fast::hash(&data).to_le_bytes());
+            zip.extend(900u32.to_le_bytes());
+            zip.extend(900u32.to_le_bytes());
+            zip.extend([1, 0, 0, 0]);
+            zip.extend(name);
+            zip.extend(data);
+        }
+        zip.extend(b"PK\x01\x02");
+        zip.resize(zip.len() + 60, 0);
+        let mut disk = Vec::new();
+        for (i, chunk) in zip.chunks(512).enumerate() {
+            if [1, 3].contains(&i) {
+                disk.extend([0xEE; 512]);
+            }
+            disk.extend(chunk);
+        }
+        disk.resize(disk.len() + 4096, 0);
+        let mut spent = 0;
+        assert_eq!(pieces(&ZIP, &disk, zip.len(), 512, &mut spent), Some(zip));
     }
 }

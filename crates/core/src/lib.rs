@@ -11,6 +11,7 @@ mod lznt1;
 pub mod ntfs;
 pub mod rebuild;
 pub mod session;
+pub mod shadow;
 mod title;
 pub mod validate;
 
@@ -401,6 +402,53 @@ fn gpt(src: &mut dyn BlockSource, sector: u64) -> Option<Vec<Volume>> {
     Some(volumes)
 }
 
+/// Sin tabla de particiones: busca sectores de arranque donde Windows y Linux
+/// colocan las particiones (cada MiB, y el sector 63 de los discos antiguos).
+// shortcut: no ve las que no estén alineadas a 1 MiB, ni usa la copia del arranque.
+pub fn lost_volumes(src: &mut dyn BlockSource, progress: &mut dyn FnMut(u64, u64)) -> Vec<Volume> {
+    let len = src.len();
+    let mut found: Vec<Volume> = Vec::new();
+    let mut at = 63 * 512;
+    while at < len && !halted() && found.len() < 128 {
+        if let Some(boot) = read_sector(src, at).filter(|b| b[510..] == [0x55, 0xAA]) {
+            let (fs, cluster_size) = identify(&boot);
+            let bytes = u64::from(u16le(&boot, 11));
+            let sectors = match fs {
+                FsKind::Ntfs => u64le(&boot, 40).checked_add(1),
+                FsKind::ExFat => Some(u64le(&boot, 72)),
+                FsKind::Fat => Some(match u16le(&boot, 19) {
+                    0 => u32le(&boot, 32).into(),
+                    n => n.into(),
+                }),
+                _ => None,
+            };
+            let bytes = match fs {
+                FsKind::ExFat => 1u64.checked_shl(boot[108].into()).unwrap_or(0),
+                _ => bytes,
+            };
+            let size = sectors.and_then(|s| s.checked_mul(bytes)).unwrap_or(0);
+            let inside = found.last().is_some_and(|v| at < v.offset + v.size);
+            if size > 0 && !inside {
+                found.push(Volume {
+                    offset: at,
+                    size: size.min(len - at),
+                    fs,
+                    cluster_size,
+                });
+            }
+        }
+        at = if at < 1 << 20 {
+            1 << 20
+        } else {
+            at + (1 << 20)
+        };
+        if at % (256 << 20) == 0 {
+            progress(at.min(len), len);
+        }
+    }
+    found
+}
+
 /// Busca volúmenes: sistema de archivos sin tabla, GPT (512 o 4096) o MBR.
 pub fn diagnose(src: &mut dyn BlockSource) -> io::Result<Layout> {
     let len = src.len();
@@ -566,6 +614,18 @@ mod tests {
         assert_eq!(
             (l.volumes[0].offset, l.volumes[0].fs),
             (512 * 12, FsKind::BitLocker)
+        );
+    }
+
+    #[test]
+    fn a_partition_without_table_is_found() {
+        let mut img = vec![0; 3 << 20];
+        ntfs_boot(&mut img, 1 << 20);
+        put(&mut img, (1 << 20) + 40, &100u64.to_le_bytes());
+        let found = lost_volumes(&mut Mem(img), &mut |_, _| {});
+        assert_eq!(
+            (found.len(), found[0].offset, found[0].size),
+            (1, 1 << 20, 101 * 512)
         );
     }
 

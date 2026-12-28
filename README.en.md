@@ -196,7 +196,6 @@ Blueless works in full without paying. If it helped you, you can [sponsor it on 
 | `crates/cli` | Command line |
 | `crates/disk` | Disk eraser |
 | `pruebas/` | End-to-end tests |
-| `docs/` | Plan and research (in Spanish) |
 
 ```
 cargo fmt --check
@@ -209,8 +208,6 @@ python pruebas/linux_real.py  # Linux: disk list, safe destination and erasing
 ```
 
 **Versions:** every code push to `main` runs the tests and, if they pass, publishes a new version. Changes that only touch documentation (`*.md`, `docs/`) do not create one. The patch number goes up automatically; to change series (0.1, 1.0), edit `version` in `Cargo.toml`.
-
-[Plan](docs/PLAN.md) · [Specification](SPEC.md) · [Documentation](docs/README.md) (in Spanish)
 
 ## License
 

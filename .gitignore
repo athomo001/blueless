@@ -17,3 +17,7 @@ blueless-reporte.csv
 __pycache__/
 Thumbs.db
 desktop.ini
+# Documentos privados: no se publican.
+/docs/
+/SPEC.md
+/CLAUDE.md

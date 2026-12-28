@@ -30,7 +30,7 @@ No paywall: whatever it finds, you can recover.</p>
 </p>
 
 > [!WARNING]
-> **Early version (0.0.1), barely tested on real disks.** Do not treat it as your only hope for data you cannot lose. Always recover to **a different disk**.
+> **Early version barely tested on real disks.** Do not treat it as your only hope for data you cannot lose. Always recover to **a different disk**.
 
 **Platform:** Windows 10 and 11, and 64-bit Linux (just added: not yet tried on real machines).
 

@@ -30,7 +30,7 @@ Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 </p>
 
 > [!WARNING]
-> **Versión inicial (0.0.1), poco probada en discos reales.** No la uses como única esperanza para datos que no puedes perder. Recupera siempre a **otro disco**.
+> **Versión poco probada en discos reales.** No la uses como única esperanza para datos que no puedes perder. Recupera siempre a **otro disco**.
 
 **Plataforma:** Windows 10 y 11, y Linux de 64 bits (recién añadido: falta probarlo en equipos reales).
 

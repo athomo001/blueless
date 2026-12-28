@@ -8,8 +8,11 @@
 - **Primera prueba real (ventana):** corrigió el pingüino cortado y el 0 % eterno. Ahora busca por pasadas: tabla vigente, zona de la tabla anterior, por contenido y recorrido completo.
 - **Sin ejecutar:** las pruebas nuevas, `blueless-disk`, el instalador y las dos tareas de CI. No se prueba en el equipo de quien desarrolla.
 - **Resultados:** árbol por ubicación y por tipo, casillas, miniaturas, vista previa, pausa y detener; se escanea una vez y se recupera lo marcado. Sin probar.
-- **Siguiente acción:** guardar y reabrir la sesión (un escaneo de horas se pierde al cerrar la ventana).
-- **Falta del alcance 0.1:** sesiones, vista previa de vídeo y PDF, fechas originales, inglés, comprobar espacio libre del destino, pruebas con volúmenes de Windows y archivos de cámaras, *fuzzing*, firma. Y `git init` + CI en verde.
+- **Publicado:** v0.0.1 con CI en verde.
+- **Hecho después (sin probar en CI):** guardar y reabrir la sesión (JSON, no SQLite), fechas originales, espacio libre del destino.
+- **ext2/3/4 (adelantado de 0.3):** inodos, carpetas y journal. Sin probar hasta que corra `pruebas/ext_real.py` en CI. Faltan *fast commits*, *inline data*, `meta_bg` y los casos T1-T16 de 12.
+- **Siguiente acción:** ver ext en CI; después, lo de 0.2.
+- **Falta del alcance 0.1:** miniaturas de vídeo, inglés, pruebas con volúmenes de Windows y archivos de cámaras, *fuzzing*, firma.
 
 **Pruebas:** se ejecutan en la integración continua (`.github/workflows/ci.yml`), no en el equipo de quien desarrolla.
 
@@ -54,7 +57,6 @@ No se pasa de fase sin cumplir su **salida**.
 | A11, M15, M16 | Copia reanudable, sin releer sectores malos, parar si el disco desaparece, tamaño real, espacio libre | F5 |
 | A7, A8 | Separar varias generaciones antiguas y deducir la geometría (hoy solo avisa) | F3 |
 | A14, M1–M3 | Memoria y coste con millones de registros | F2 |
-| A1 | Comprobar el espacio libre del destino | F2 |
 | M8, M10–M14 | Particiones extendidas y validaciones menores | F2 |
 | 15 §13 | Avisar de miembro de RAID/LVM; BitLocker To Go se toma por FAT; `BlockSource` sin `sector_size` | F5 |
 
@@ -100,7 +102,7 @@ Guía: "Especificación de implementación" en [01](investigacion/01-ntfs.md). C
 - [x] *Data runs*, residentes, *sparse*, ADS
 - [x] Rutas con secuencia y huérfanos
 - [x] Papelera `$I`
-- [ ] Fechas originales
+- [x] Fechas originales
 - [x] LZNT1
 - [x] `scan` y `recover` con nombres saneados
 - [ ] `show`, sesiones SQLite

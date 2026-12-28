@@ -35,8 +35,8 @@ Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 
 ## Qué hace
 
-- **Recupera de NTFS, exFAT y FAT12/16/32**, con sus carpetas y nombres. En NTFS también los archivos comprimidos, y devuelve su nombre a lo que pasó por la papelera.
-- **Busca por contenido** lo que ya no tiene nombre, por ejemplo tras un formateo: JPEG, PNG, PDF, ZIP, Word, Excel y PowerPoint (antiguos y nuevos), MP3, WAV, AVI, MP4 y MOV. Los vídeos pueden pasar de 64 MiB; el resto no.
+- **Recupera de NTFS, exFAT, FAT12/16/32 y ext2/3/4**, con sus carpetas y nombres (en ext, cuando el journal todavía los guarda). En NTFS también los archivos comprimidos, y devuelve su nombre a lo que pasó por la papelera.
+- **Busca por contenido** lo que ya no tiene nombre, por ejemplo tras un formateo: fotos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documentos (PDF, Word, Excel y PowerPoint antiguos y nuevos, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), vídeo (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z y bases SQLite. Vídeos, 7z y SQLite pueden pasar de 64 MiB; el resto no.
 - **Rearma** Office, ZIP y PNG partidos o entremezclados con música, solo si las sumas de control lo confirman.
 - **Revisa cada archivo por dentro** para que no salgan dos pegados, y deja un informe con estado y SHA-256.
 - **Clona discos a imagen**, reanudable y con SHA-256: completa (forense) o solo los datos en uso.
@@ -47,7 +47,9 @@ Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 1. **Origen:** elige la unidad, el disco o una imagen. Para leer una unidad o un disco, pulsa «Reabrir como administrador».
 2. **Objetivo:** qué tipo de archivos buscas. La **búsqueda profunda** sirve para discos formateados.
 3. **Resultados:** van apareciendo mientras busca. Puedes pausar o detener, recorrerlos por carpeta o por tipo y ver una vista previa.
-4. **Recuperar:** marca lo que quieras y elige una carpeta en otro disco.
+4. **Recuperar:** marca lo que quieras y elige una carpeta en otro disco. Los archivos con nombre conservan sus fechas.
+
+Con «Guardar sesión…» (en otro disco) puedes cerrar y recuperar otro día desde «Abrir sesión guardada…», sin volver a escanear. Una búsqueda cortada a medias no se continúa: la sesión guarda lo encontrado hasta ahí.
 
 La búsqueda profunda muestra primero lo más rápido: la tabla de archivos, la zona de la tabla anterior, los archivos por contenido y, al final, el recorrido completo. En un disco grande son horas, porque lo lee dos veces.
 
@@ -115,15 +117,14 @@ Nada de esto está hecho todavía.
 
 **Uso**
 
-- Guardar y reabrir la sesión: hoy, al cerrar la ventana se pierden los resultados.
-- Comprobar que en el disco de destino hay espacio libre suficiente.
-- Conservar las fechas originales.
 - Interfaz en inglés.
 - Miniaturas de vídeo y vista previa de `.doc` y `.xls` antiguos.
 
 **Recuperación**
 
-- ext2/3/4, APFS, HFS+, ReFS, RAID y LVM: hoy se detectan y se avisa.
+- Buscar por contenido FLAC, RAR, MPG y los RAW que no son CR2, CR3 ni NEF (por nombre ya salen).
+- APFS, HFS+, ReFS, RAID y LVM: hoy se detectan y se avisa.
+- En ext4: *fast commits*, archivos diminutos guardados en el inodo y volúmenes con `meta_bg`.
 - Rearmar archivos partidos en varios trozos; hoy solo algunos casos de dos.
 - Separar varias generaciones de formatos anteriores y deducir su geometría.
 - Recuperar desde copias de sombra de Windows.

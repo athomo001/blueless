@@ -37,8 +37,8 @@ The window (GUI) is currently in Spanish only; the labels below are quoted as th
 
 ## What it does
 
-- **Recovers from NTFS, exFAT and FAT12/16/32**, keeping folders and names. On NTFS it also handles compressed files and restores the names of files that went through the Recycle Bin.
-- **Searches by content** for files that no longer have a name, for example after a format: JPEG, PNG, PDF, ZIP, Word, Excel and PowerPoint (old and new), MP3, WAV, AVI, MP4 and MOV. Videos can be larger than 64 MiB; other types cannot.
+- **Recovers from NTFS, exFAT, FAT12/16/32 and ext2/3/4**, keeping folders and names (on ext, when the journal still holds them). On NTFS it also handles compressed files and restores the names of files that went through the Recycle Bin.
+- **Searches by content** for files that no longer have a name, for example after a format: photos (JPEG, PNG, GIF, BMP, HEIC, TIFF, CR2, CR3, NEF), documents (PDF, old and new Word, Excel and PowerPoint, OpenDocument, EPUB), audio (MP3, WAV, M4A, OGG, Opus, WMA), video (MP4, MOV, 3GP, AVI, MKV, WebM, WMV), ZIP, 7z and SQLite databases. Videos, 7z and SQLite can be larger than 64 MiB; other types cannot.
 - **Reassembles** Office, ZIP and PNG files that are split or interleaved with music, only when checksums confirm it.
 - **Inspects every file** so that two are not delivered glued together, and writes a report with each file's state and SHA-256.
 - **Clones disks to an image**, resumable and with SHA-256: full (forensic) or only the data in use.
@@ -49,7 +49,9 @@ The window (GUI) is currently in Spanish only; the labels below are quoted as th
 1. **Source:** pick the drive, disk or image. To read a drive or disk, press "Reabrir como administrador" (reopen as administrator).
 2. **Goal:** which file types you want. The **deep search** is for formatted disks.
 3. **Results:** they appear while it searches. You can pause or stop, browse by folder or type, and preview.
-4. **Recover:** tick what you want and choose a folder on another disk.
+4. **Recover:** tick what you want and choose a folder on another disk. Files with names keep their dates.
+
+With "Guardar sesión…" (save session, to another disk) you can close and recover another day via "Abrir sesión guardada…", without scanning again. A search cut short cannot be resumed: the session keeps what was found up to then.
 
 The deep search shows the fastest results first: the file table, the area of the previous table, files found by content and, last, the full sweep. On a large disk it takes hours, because it reads it twice.
 
@@ -121,15 +123,14 @@ None of this is done yet.
 
 **Usability**
 
-- Saving and reopening a session: today, closing the window loses the results.
-- Checking that the destination disk has enough free space.
-- Keeping the original file dates.
 - English user interface.
 - Video thumbnails and preview of legacy `.doc` and `.xls`.
 
 **Recovery**
 
-- ext2/3/4, APFS, HFS+, ReFS, RAID and LVM: today they are detected and reported.
+- Content search for FLAC, RAR, MPG and RAW formats other than CR2, CR3 and NEF (they are already recovered by name).
+- APFS, HFS+, ReFS, RAID and LVM: today they are detected and reported.
+- On ext4: fast commits, tiny files stored inside the inode and `meta_bg` volumes.
 - Reassembling files split into many fragments; today only some two-fragment cases.
 - Telling apart several generations of earlier formats and inferring their geometry.
 - Recovering from Windows shadow copies.

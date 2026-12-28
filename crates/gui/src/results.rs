@@ -72,11 +72,11 @@ fn extension(name: &str) -> String {
 
 fn category(ext: &str) -> &'static str {
     match ext {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "heic" | "raw" | "cr2" | "nef" => {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "heic" | "raw" | "cr2" | "cr3" | "nef" => {
             "Imágenes"
         }
-        "mp4" | "mov" | "avi" | "mkv" | "wmv" | "mpg" => "Vídeos",
-        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "wma" => "Audio",
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "wmv" | "mpg" => "Vídeos",
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "wma" => "Audio",
         "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "odt" | "ods" | "odp"
         | "txt" | "csv" => "Documentos",
         _ => "Otros",
@@ -285,6 +285,10 @@ impl Results {
 
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
     }
 
     pub fn push(&mut self, item: Item) {

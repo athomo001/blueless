@@ -6,13 +6,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::ntfs::{self, Found, State};
+use crate::ntfs::{self, Found, State, Times};
 use crate::validate::{self, Verdict};
-use crate::{BlockSource, FsKind, ImageFile, carve, diagnose, fat, image, rebuild, salvage};
+use crate::{BlockSource, FsKind, ImageFile, carve, diagnose, ext, fat, image, rebuild, salvage};
 
 const TICK: Duration = Duration::from_millis(200);
 
@@ -26,18 +27,41 @@ pub enum Event {
     File(Item),
 }
 
-#[derive(Debug, Clone)]
+// Con un alias, serde no intenta tomar el texto prestado del archivo de sesión.
+type StateName = &'static str;
+
+/// Todos los estados que puede tener un hallazgo.
+const STATES: [&str; 9] = [
+    "comprobado",
+    "probable",
+    "sin comprobar",
+    "dudoso",
+    "parcial",
+    "dañado",
+    "sobrescrito",
+    "incompleto",
+    "no soportado",
+];
+
+fn state_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StateName, D::Error> {
+    let text = <String as serde::Deserialize>::deserialize(d)?;
+    let known = STATES.into_iter().find(|s| *s == text);
+    known.ok_or_else(|| serde::de::Error::custom("estado desconocido"))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub path: String,
     pub size: u64,
-    pub state: &'static str,
+    #[serde(deserialize_with = "state_name")]
+    pub state: StateName,
     pub note: String,
     pub sha256: String,
     /// De dónde sale, para verlo o recuperarlo sin volver a escanear.
     pub from: Origin,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     /// Encontrado por sus metadatos.
     Entry(Box<Found>),
@@ -117,6 +141,61 @@ fn create_new(path: &Path) -> io::Result<(File, PathBuf)> {
         }
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Minutos que hay que sumar a UTC para tener la hora de este equipo.
+// shortcut: la zona de hoy para todas las fechas; con horario de verano puede fallar en 1 h.
+fn utc_offset() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let script = "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes";
+        powershell(script)
+            .first()
+            .and_then(|l| l.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Devuelve a la copia sus fechas originales. Si el destino no deja, se queda sin ellas.
+fn set_times(path: &Path, times: Times) {
+    let fix = |t: Option<SystemTime>| {
+        let t = t?;
+        if !times.local {
+            return Some(t);
+        }
+        let minutes = utc_offset();
+        let shift = Duration::from_secs(minutes.unsigned_abs() * 60);
+        if minutes < 0 {
+            t.checked_add(shift)
+        } else {
+            t.checked_sub(shift)
+        }
+    };
+    let (created, modified) = (fix(times.created), fix(times.modified));
+    let mut new = fs::FileTimes::new();
+    if let Some(t) = modified {
+        new = new.set_modified(t);
+    }
+    #[cfg(windows)]
+    if let Some(t) = created {
+        new = std::os::windows::fs::FileTimesExt::set_created(new, t);
+    }
+    #[cfg(not(windows))]
+    let _ = created;
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(new);
+    }
+}
+
+/// Espacio libre en la unidad de `dir`, si se puede saber.
+fn free_space(dir: &Path) -> Option<u64> {
+    let real = std::path::absolute(dir).ok()?;
+    let letter = real.to_string_lossy().chars().next()?;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let script = format!("(Get-Volume -DriveLetter {letter}).SizeRemaining");
+    powershell(&script).first()?.parse().ok()
 }
 
 /// Salida de una consulta de PowerShell de solo lectura, una línea por elemento.
@@ -299,6 +378,7 @@ impl Run<'_> {
         let result =
             ntfs::extract(&mut self.img, f, &mut file).and_then(|lost| file.flush().map(|()| lost));
         drop(file);
+        set_times(&path, f.times);
         // Que no salgan dos archivos pegados: se relee lo escrito y se mira por dentro.
         // shortcut: hasta 512 MiB; lo mayor pide validadores incrementales.
         let verdict = match result {
@@ -421,6 +501,7 @@ impl Run<'_> {
                     Ok(path)
                 });
                 let Ok(path) = done else { return true };
+                set_times(&path, f.times);
                 item.state = "comprobado";
                 item.note = "rearmado de sus trozos".into();
                 item.sha256 = sha256(&path).unwrap_or_default();
@@ -535,7 +616,6 @@ impl Run<'_> {
                 FsKind::Lvm => "miembro de LVM: todavía no se sabe ensamblar",
                 FsKind::Raid => "miembro de un RAID de Linux: todavía no se sabe ensamblar",
                 FsKind::Refs => "ReFS: todavía no soportado",
-                FsKind::Ext => "ext2/3/4: todavía no soportado",
                 _ => continue,
             };
             locked = true;
@@ -543,7 +623,7 @@ impl Run<'_> {
         }
         if usable.is_empty() {
             if locked || !self.options.deep {
-                return Err(io::Error::other("no hay volúmenes NTFS, exFAT o FAT"));
+                return Err(io::Error::other("no hay volúmenes NTFS, exFAT, FAT o ext"));
             }
             self.warn("No se reconoce el sistema de archivos: se busca solo por contenido.");
             let len = self.img.len();
@@ -561,7 +641,8 @@ impl Run<'_> {
             let mut done = HashSet::new();
             // 0: tabla vigente. 1: su zona (solo NTFS). 2: el volumen entero.
             let ntfs = v.fs == FsKind::Ntfs;
-            let passes: &[u8] = match (deep, ntfs) {
+            // En ext todo sale de sus tablas y su journal: con una pasada basta.
+            let passes: &[u8] = match (deep && v.fs != FsKind::Ext, ntfs) {
                 (false, _) => &[0],
                 (true, false) => &[0, 2],
                 (true, true) => &[0, 1, 2],
@@ -573,6 +654,7 @@ impl Run<'_> {
                 }
                 let full = pass == 2;
                 let reader = match (ntfs, pass) {
+                    _ if v.fs == FsKind::Ext => ext::scan,
                     (true, 0) => ntfs::quick,
                     (true, 1) => ntfs::nearby,
                     (true, _) => ntfs::scan,
@@ -888,6 +970,17 @@ pub fn restore(
             "destino inseguro: está en lo que se está recuperando",
         ));
     }
+    let need: u64 = items
+        .iter()
+        .filter(|i| !["sobrescrito", "no soportado", "incompleto"].contains(&i.state))
+        .fold(0, |sum, i| sum.saturating_add(i.size));
+    if let Some(free) = free_space(dest).filter(|&free| free < need) {
+        return Err(io::Error::other(format!(
+            "no cabe: hacen falta {} MiB y en el destino quedan {} MiB",
+            need.div_ceil(1 << 20),
+            free >> 20
+        )));
+    }
     let mut run = Run {
         img: ImageFile::open(source)?,
         options: Options {
@@ -945,6 +1038,66 @@ pub fn restore(
     }
     run.write_report(dest)?;
     Ok(run.failed)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored<'a> {
+    version: u32,
+    source: PathBuf,
+    /// Tamaño y huella del principio del origen: que no se abra sobre otro disco.
+    len: u64,
+    print: String,
+    items: std::borrow::Cow<'a, [Item]>,
+}
+
+fn identity(source: &Path) -> io::Result<(u64, String)> {
+    let mut img = ImageFile::open(source)?;
+    let mut head = vec![0; img.len().min(1 << 20) as usize];
+    salvage(&mut img, 0, &mut head, &mut Vec::new());
+    Ok((img.len(), hex(&Sha256::digest(&head))))
+}
+
+/// Guarda lo encontrado para recuperarlo otro día sin volver a escanear.
+pub fn save_session(file: &Path, source: &Path, items: &[Item]) -> io::Result<()> {
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if unsafe_destination(source, file) || same(source, file) {
+        return Err(io::Error::other(
+            "destino inseguro: está en lo que se está recuperando",
+        ));
+    }
+    let (len, print) = identity(source)?;
+    let stored = Stored {
+        version: 1,
+        source: source.into(),
+        len,
+        print,
+        items: items.into(),
+    };
+    // Primero aparte: un corte no debe destrozar la sesión anterior.
+    let mut temp = file.as_os_str().to_owned();
+    temp.push(".tmp");
+    let mut out = io::BufWriter::new(File::create(&temp)?);
+    serde_json::to_writer(&mut out, &stored)?;
+    out.into_inner()?.sync_all()?;
+    fs::rename(&temp, file)
+}
+
+/// Devuelve el origen y lo que se había encontrado en él.
+pub fn load_session(file: &Path) -> io::Result<(PathBuf, Vec<Item>)> {
+    let stored: Stored = serde_json::from_reader(io::BufReader::new(File::open(file)?))?;
+    let sane = |i: &Item| match &i.from {
+        Origin::Entry(f) => f.sane(),
+        Origin::Raw { offset, len } => offset.checked_add(*len).is_some_and(|e| e <= stored.len),
+    };
+    if stored.version != 1 || !stored.items.iter().all(sane) {
+        return Err(io::Error::other("sesión dañada o de otra versión"));
+    }
+    if identity(&stored.source)? != (stored.len, stored.print) {
+        return Err(io::Error::other(
+            "el origen ya no es el mismo que cuando se guardó la sesión",
+        ));
+    }
+    Ok((stored.source, stored.items.into_owned()))
 }
 
 /// Texto legible de un documento, para la vista previa.
@@ -1041,6 +1194,28 @@ mod tests {
         assert_eq!((failed, names), (0, vec![("_.ZIP".into(), "comprobado")]));
         assert_eq!(fs::read(out.join("_.ZIP")).unwrap(), doc);
         assert!(out.join("blueless-reporte.csv").exists());
+
+        // La sesión guardada recupera lo mismo, con su fecha, sin escanear otra vez.
+        let mut items = Vec::new();
+        let listing = Options {
+            dest: None,
+            deep: false,
+            only: &[],
+        };
+        recover(&source, listing, &mut |e| {
+            if let Event::File(f) = e {
+                items.push(f);
+            }
+        })
+        .unwrap();
+        let session = dir.join("sesion.blueless");
+        save_session(&session, &source, &items).unwrap();
+        let (from, loaded) = load_session(&session).unwrap();
+        assert_eq!((from.as_path(), loaded.len()), (source.as_path(), 1));
+        let again = dir.join("otra");
+        restore(&from, &loaded, &again, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(again.join("_.ZIP")).unwrap(), doc);
+        assert!(save_session(&source, &source, &items).is_err());
 
         let copy = dir.join("copia.img");
         let (lost, hash) = make_image(&source, &copy, false, &mut |_, _, _| {}).unwrap();

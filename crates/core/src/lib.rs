@@ -1,6 +1,7 @@
 //! Motor de Blueless. Todo lo leído del origen es entrada hostil.
 
 pub mod carve;
+pub mod ext;
 pub mod fat;
 pub mod image;
 mod lznt1;
@@ -164,7 +165,7 @@ pub enum FsKind {
 
 impl FsKind {
     pub fn supported(self) -> bool {
-        matches!(self, Self::Ntfs | Self::ExFat | Self::Fat)
+        matches!(self, Self::Ntfs | Self::ExFat | Self::Fat | Self::Ext)
     }
 }
 

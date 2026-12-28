@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ntfs::{self, Found, State, Times};
 use crate::validate::{self, Verdict};
-use crate::{BlockSource, FsKind, ImageFile, carve, diagnose, ext, fat, image, rebuild, salvage};
+use crate::{
+    BlockSource, FsKind, ImageFile, carve, diagnose, ext, fat, image, linux, rebuild, salvage,
+};
 
 const TICK: Duration = Duration::from_millis(200);
 
@@ -137,10 +139,23 @@ fn create_new(path: &Path) -> io::Result<(File, PathBuf)> {
             .open(&candidate)
         {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            other => return other.map(|f| (f, candidate.into())),
+            other => {
+                return other.map(|f| {
+                    linux::give_back(Path::new(&candidate));
+                    (f, candidate.into())
+                });
+            }
         }
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// `create_dir_all` que devuelve a su dueño las carpetas que crea.
+fn make_dirs(path: &Path) -> io::Result<()> {
+    let new: Vec<&Path> = path.ancestors().take_while(|a| !a.exists()).collect();
+    fs::create_dir_all(path)?;
+    new.into_iter().for_each(linux::give_back);
+    Ok(())
 }
 
 /// Minutos que hay que sumar a UTC para tener la hora de este equipo.
@@ -148,6 +163,9 @@ fn create_new(path: &Path) -> io::Result<(File, PathBuf)> {
 fn utc_offset() -> i64 {
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
+        if !cfg!(windows) {
+            return linux::utc_offset();
+        }
         let script = "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes";
         powershell(script)
             .first()
@@ -189,6 +207,9 @@ fn set_times(path: &Path, times: Times) {
 
 /// Espacio libre en la unidad de `dir`, si se puede saber.
 fn free_space(dir: &Path) -> Option<u64> {
+    if !cfg!(windows) {
+        return linux::free_space(dir);
+    }
     let real = std::path::absolute(dir).ok()?;
     let letter = real.to_string_lossy().chars().next()?;
     if !letter.is_ascii_alphabetic() {
@@ -219,6 +240,9 @@ fn powershell(script: &str) -> Vec<String> {
 
 /// Unidades y discos como (ruta que se abre, descripción).
 pub fn sources() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return linux::sources();
+    }
     let script = r#"
 Get-Volume | Where-Object DriveLetter | ForEach-Object { "\\.\$($_.DriveLetter):`tUnidad $($_.DriveLetter): $($_.FileSystemLabel) ($($_.FileSystemType), $([math]::Round($_.Size/1GB,1)) GB)" }
 Get-Disk | Sort-Object Number | ForEach-Object { "\\.\PhysicalDrive$($_.Number)`tDisco $($_.Number): $($_.FriendlyName) ($([math]::Round($_.Size/1GB,1)) GB)" }
@@ -240,7 +264,7 @@ fn disk_of(letter: char) -> Option<u32> {
 pub fn unsafe_destination(source: &Path, dest: &Path) -> bool {
     let source = source.to_string_lossy();
     let Some(device) = source.strip_prefix(r"\\.\") else {
-        return false; // una imagen: nunca se sobrescribe un archivo existente
+        return linux::unsafe_destination(Path::new(source.as_ref()), dest);
     };
     // El destino puede no existir aún: se resuelve el primer antecesor que exista.
     let real = std::path::absolute(dest)
@@ -373,7 +397,7 @@ impl Run<'_> {
             }
             folder = next;
         }
-        fs::create_dir_all(&folder)?;
+        make_dirs(&folder)?;
         let (mut file, path) = create_new(&folder.join(name))?;
         let result =
             ntfs::extract(&mut self.img, f, &mut file).and_then(|lost| file.flush().map(|()| lost));
@@ -567,7 +591,7 @@ impl Run<'_> {
                 }
                 let mut lost = 0;
                 if let Some(dir) = &dir {
-                    fs::create_dir_all(dir)?;
+                    make_dirs(dir)?;
                     let (mut file, _) = create_new(&dir.join(&name))?;
                     match &c.data {
                         Some(data) => file.write_all(data)?,
@@ -611,7 +635,7 @@ impl Run<'_> {
                     usable.push(v);
                     continue;
                 }
-                FsKind::BitLocker => "BitLocker: desbloquéalo en Windows y elige la unidad",
+                FsKind::BitLocker => "BitLocker: desbloquéalo y elige la unidad abierta",
                 FsKind::Luks => "cifrado LUKS: hay que abrirlo antes",
                 FsKind::Lvm => "miembro de LVM: todavía no se sabe ensamblar",
                 FsKind::Raid => "miembro de un RAID de Linux: todavía no se sabe ensamblar",
@@ -739,7 +763,7 @@ impl Run<'_> {
 
     /// RF-12: lo recuperado, con su estado y su huella.
     fn write_report(&self, dest: &Path) -> io::Result<()> {
-        fs::create_dir_all(dest)?;
+        make_dirs(dest)?;
         let (mut file, _) = create_new(&dest.join("blueless-reporte.csv"))?;
         // Un nombre que empiece por = no debe convertirse en fórmula al abrirlo.
         let quote = |s: &str| {
@@ -882,6 +906,8 @@ pub fn make_image(
             vec![(0, total)]
         }
     };
+    linux::give_back(dest);
+    linux::give_back(map);
     out.set_len(total)?;
     let data = out.try_clone()?;
     let mut draft = map.as_os_str().to_owned();
@@ -893,6 +919,7 @@ pub fn make_image(
         let mut all = [left, &skipped[..]].concat();
         all.sort_unstable();
         fs::write(&draft, image::mapfile(total, &all))?;
+        linux::give_back(Path::new(&draft));
         fs::rename(&draft, map)
     })?;
     let lost = bad.iter().map(|b| b.1).sum();
@@ -1016,7 +1043,7 @@ pub fn restore(
         });
         let name = item.path.rsplit('/').next().unwrap_or_default();
         let mut item = item.clone();
-        let saved = fs::create_dir_all(&folder)
+        let saved = make_dirs(&folder)
             .and_then(|()| create_new(&folder.join(safe_name(name))))
             .and_then(|(mut file, _)| copy_out(&mut run.img, offset, len, &mut file));
         match saved {
@@ -1079,6 +1106,7 @@ pub fn save_session(file: &Path, source: &Path, items: &[Item]) -> io::Result<()
     let mut out = io::BufWriter::new(File::create(&temp)?);
     serde_json::to_writer(&mut out, &stored)?;
     out.into_inner()?.sync_all()?;
+    linux::give_back(Path::new(&temp));
     fs::rename(&temp, file)
 }
 
@@ -1244,15 +1272,20 @@ mod tests {
 
     #[test]
     fn never_saves_on_the_source_drive() {
+        if !cfg!(windows) {
+            return; // en Linux lo prueba pruebas/linux_real.py con discos de verdad
+        }
         let here = std::env::current_dir().unwrap();
         let letter = here.to_string_lossy().chars().next().unwrap();
         let source = PathBuf::from(format!(r"\\.\{letter}:"));
-        let windows = cfg!(windows);
         assert!(unsafe_destination(&source, Path::new("salida")));
         assert!(!unsafe_destination(
             Path::new("disco.img"),
             Path::new("salida")
         ));
-        assert!(!windows || unsafe_destination(Path::new(r"\\.\raro"), Path::new("salida")));
+        assert!(unsafe_destination(
+            Path::new(r"\\.\raro"),
+            Path::new("salida")
+        ));
     }
 }

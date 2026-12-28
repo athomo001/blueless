@@ -11,7 +11,8 @@
 - **Publicado:** v0.0.1 con CI en verde.
 - **Hecho después (sin probar en CI):** guardar y reabrir la sesión (JSON, no SQLite), fechas originales, espacio libre del destino.
 - **ext2/3/4 (adelantado de 0.3):** inodos, carpetas y journal. Sin probar hasta que corra `pruebas/ext_real.py` en CI. Faltan *fast commits*, *inline data*, `meta_bg` y los casos T1-T16 de 12.
-- **Siguiente acción:** ver ext en CI; después, lo de 0.2.
+- **Linux (adelantado de 1.x, rama `develop`):** lista de discos, destino seguro, borrado y paquetes `.deb`, `.rpm` y AppImage hechos en CI. Compila en Windows; sin ejecutar en Linux.
+- **Siguiente acción:** ver ext y Linux en CI; probar los paquetes en un Linux con escritorio; después, lo de 0.2.
 - **Falta del alcance 0.1:** miniaturas de vídeo, inglés, pruebas con volúmenes de Windows y archivos de cámaras, *fuzzing*, firma.
 
 **Pruebas:** se ejecutan en la integración continua (`.github/workflows/ci.yml`), no en el equipo de quien desarrolla.

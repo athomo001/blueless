@@ -33,8 +33,8 @@ fn kind(s: &[u8]) -> Option<&'static str> {
         _ if s.starts_with(b"RIFF") && (s[8..12] == *b"WAVE" || s[8..12] == *b"AVI ") => "riff",
         _ if s.starts_with(b"GIF87a") || s.starts_with(b"GIF89a") => "gif",
         _ if s.starts_with(b"BM") && s[6..10] == [0; 4] => "bmp",
-        // Solo la primera página de una grabación.
-        _ if s.starts_with(b"OggS\0\x02") => "ogg",
+        // Solo la primera página de una grabación (que puede ser también la última).
+        _ if s.starts_with(b"OggS\0") && s[5] & 3 == 2 => "ogg",
         _ if s.starts_with(b"II*\0") || s.starts_with(b"MM\0*") => "tif",
         _ if s.starts_with(&ASF) => "asf",
         _ if s.starts_with(b"\x1A\x45\xDF\xA3") => "mkv",

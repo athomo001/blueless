@@ -58,6 +58,7 @@ impl Sponsor {
 
     fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        blueless_core::linux::give_back(dir);
         // Aparte y luego renombrar: un corte a mitad no deja el archivo roto.
         let temp = dir.join("sponsor.tmp");
         let mut file = std::fs::File::create(&temp)?;
@@ -70,6 +71,7 @@ impl Sponsor {
             u8::from(self.unlocked)
         )?;
         file.sync_all()?;
+        blueless_core::linux::give_back(&temp);
         std::fs::rename(temp, dir.join(FILE))
     }
 
@@ -155,8 +157,9 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         let base = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("HOME"))
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(std::env::temp_dir);
         let dir = base.join(PROJECT);
         Self {
             state: Sponsor::read(&dir),

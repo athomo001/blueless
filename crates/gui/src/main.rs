@@ -413,7 +413,7 @@ impl App {
             if ui.button("Actualizar lista").clicked() {
                 self.sources = session::sources();
             }
-            if cfg!(windows) && ui.button("Reabrir como administrador").clicked() {
+            if ui.button("Reabrir como administrador").clicked() {
                 elevate(ui.ctx());
             }
         });
@@ -608,7 +608,7 @@ impl App {
                         if let Some(dest) = &self.dest
                             && ui.button("Abrir la carpeta").clicked()
                         {
-                            let _ = std::process::Command::new("explorer").arg(dest).spawn();
+                            let _ = std::process::Command::new(OPENER).arg(dest).spawn();
                         }
                         if ui.button("Empezar otra vez").clicked() {
                             self.restart();
@@ -673,18 +673,54 @@ impl App {
 
 fn explain(e: std::io::Error) -> String {
     match e.kind() {
-        std::io::ErrorKind::PermissionDenied => {
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => {
             "Sin permiso: cierra Blueless y ábrelo con «Ejecutar como administrador»".into()
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            "Sin permiso: pulsa «Reabrir como administrador»".into()
         }
         _ => e.to_string(),
     }
 }
 
+/// Con qué se abre una carpeta o un archivo.
+const OPENER: &str = if cfg!(windows) {
+    "explorer"
+} else {
+    "xdg-open"
+};
+
 /// Windows pregunta y abre otra copia con permisos; esta se cierra si acepta.
+/// En Linux pregunta `pkexec`, y esta se minimiza: si se cancela, sigue ahí.
 fn elevate(ctx: &egui::Context) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    if !cfg!(windows) {
+        // Dentro de un AppImage, root no puede entrar en el montaje: se abre el archivo.
+        let exe = std::env::var_os("APPIMAGE").map_or(exe, Into::into);
+        // `pkexec` borra el entorno: sin estas variables no se puede abrir la ventana.
+        let keep = [
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_CURRENT_DESKTOP",
+            "HOME",
+        ];
+        let vars = keep
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}")));
+        let started = std::process::Command::new("pkexec")
+            .arg("env")
+            .args(vars)
+            .arg(exe)
+            .spawn();
+        if started.is_ok() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        return;
+    }
     // La ruta va por variable de entorno: nada que escapar en el guion.
     let started = std::process::Command::new("powershell")
         .args([

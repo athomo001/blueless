@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Blueless
+Comment=Recupera archivos borrados
+Comment[en]=Recover deleted files
+Exec=blueless-gui
+Icon=blueless
+Categories=System;Utility;
+Terminal=false

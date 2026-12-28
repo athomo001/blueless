@@ -1,5 +1,7 @@
 //! Borrado de discos (SPEC §5c). Programa aparte: el recuperador no contiene
-//! código que borre (BO-01). Borra con las herramientas de Windows.
+//! código que borre (BO-01). Borra con las herramientas de cada sistema.
+
+mod linux;
 
 use std::io::{self, BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
@@ -13,9 +15,17 @@ const USAGE: &str = r"Uso (como administrador):
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
 
+const USAGE_LINUX: &str = "Uso (con sudo; mira los nombres con lsblk):
+  blueless-disk rapido /dev/sdb1    formato rápido: LO BORRADO SE PUEDE RECUPERAR
+  blueless-disk seguro /dev/sdb1    escribe ceros en toda la partición y la formatea
+  blueless-disk ceros  /dev/sdb     escribe ceros en todo el disco, tablas incluidas
+En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
+guarda bloques que el sistema no alcanza.";
+
 #[derive(Debug, Clone, Default)]
 struct Disk {
-    number: u32,
+    /// El número en Windows; la ruta en Linux.
+    name: String,
     serial: String,
     model: String,
     size: u64,
@@ -23,22 +33,23 @@ struct Disk {
 }
 
 /// BO-02: ni el disco de Windows ni el que ejecuta Blueless.
-fn refusal(disk: &Disk, running_from: Option<u32>) -> Option<&'static str> {
+fn refusal(disk: &Disk, running_from: Option<&[String]>) -> Option<&'static str> {
     if disk.system {
-        Some("es el disco de Windows")
-    } else if running_from.is_none() {
-        Some("no se puede saber desde qué disco se ejecuta Blueless")
-    } else if running_from == Some(disk.number) {
-        Some("Blueless se está ejecutando desde ese disco")
-    } else {
-        None
+        return Some("es el disco del sistema operativo");
+    }
+    match running_from {
+        None => Some("no se puede saber desde qué disco se ejecuta Blueless"),
+        Some(used) if used.contains(&disk.name) => {
+            Some("Blueless se está ejecutando desde ese disco")
+        }
+        Some(_) => None,
     }
 }
 
 /// Lo que hay que teclear para confirmar (BO-03).
 fn phrase(disk: &Disk) -> String {
     match disk.serial.trim() {
-        "" => format!("DISCO {}", disk.number),
+        "" => format!("DISCO {}", disk.name),
         serial => serial.into(),
     }
 }
@@ -72,7 +83,7 @@ fn disk(number: u32) -> io::Result<Disk> {
     );
     match &powershell(&script)?[..] {
         [serial, model, size, system] => Ok(Disk {
-            number,
+            name: number.to_string(),
             serial: serial.clone(),
             model: model.clone(),
             size: size.parse().unwrap_or(0),
@@ -90,22 +101,28 @@ fn confirm(disk: &Disk, what: &str) -> io::Result<()> {
         .chars()
         .next()
         .filter(char::is_ascii_alphabetic)
-        .and_then(|letter| disk_of(letter).ok());
-    if let Some(why) = refusal(disk, running_from) {
+        .and_then(|letter| disk_of(letter).ok())
+        .map(|n| [n.to_string()]);
+    if let Some(why) = refusal(disk, running_from.as_ref().map(<[String; 1]>::as_slice)) {
         return Err(io::Error::other(format!("prohibido: {why}")));
     }
+    let script = format!(
+        "Get-Partition -DiskNumber {} | Get-Volume | ForEach-Object {{ \"  $($_.DriveLetter): $($_.FileSystemLabel) $($_.FileSystemType), usados $([math]::Round(($_.Size - $_.SizeRemaining)/1GB,1)) GB\" }}",
+        disk.name
+    );
+    ask(disk, &powershell(&script).unwrap_or_default(), what)
+}
+
+/// Enseña el disco y lo que tiene, y exige teclear su serie.
+fn ask(disk: &Disk, contents: &[String], what: &str) -> io::Result<()> {
     println!(
         "Disco {}: {} ({:.1} GB), serie {}",
-        disk.number,
+        disk.name,
         disk.model,
         disk.size as f64 / 1e9,
         disk.serial
     );
-    let script = format!(
-        "Get-Partition -DiskNumber {} | Get-Volume | ForEach-Object {{ \"  $($_.DriveLetter): $($_.FileSystemLabel) $($_.FileSystemType), usados $([math]::Round(($_.Size - $_.SizeRemaining)/1GB,1)) GB\" }}",
-        disk.number
-    );
-    for line in powershell(&script).unwrap_or_default() {
+    for line in contents {
         println!("  {line}");
     }
     println!("{what}");
@@ -187,11 +204,14 @@ fn zero(number: u32) -> io::Result<()> {
     if !child.wait()?.success() {
         return Err(io::Error::other("diskpart falló"));
     }
+    verify(&format!(r"\\.\PhysicalDrive{number}"))
+}
+
+fn verify(path: &str) -> io::Result<()> {
     println!("Verificando por lectura…");
-    let path = format!(r"\\.\PhysicalDrive{number}");
     let (dirty, unreadable) = verify_zeros(&mut ImageFile::open(path.as_ref())?);
     if dirty == 0 && unreadable == 0 {
-        println!("Verificado: todo el disco lee ceros.");
+        println!("Verificado: se leen ceros de principio a fin.");
         Ok(())
     } else {
         Err(io::Error::other(format!(
@@ -202,14 +222,18 @@ fn zero(number: u32) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let windows = cfg!(windows);
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["rapido", target] => format_volume(target, false),
-        ["seguro", target] => format_volume(target, true),
-        ["ceros", number] if number.parse::<u32>().is_ok() => {
+        ["rapido", target] if windows => format_volume(target, false),
+        ["seguro", target] if windows => format_volume(target, true),
+        ["ceros", number] if windows && number.parse::<u32>().is_ok() => {
             zero(number.parse().expect("comprobado"))
         }
+        ["rapido", target] if !windows => linux::format_volume(target, false),
+        ["seguro", target] if !windows => linux::format_volume(target, true),
+        ["ceros", target] if !windows => linux::zero(target),
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{}", if windows { USAGE } else { USAGE_LINUX });
             return ExitCode::from(2);
         }
     };
@@ -229,19 +253,21 @@ mod tests {
     #[test]
     fn never_the_windows_disk_or_our_own() {
         let disk = Disk {
-            number: 2,
+            name: "2".into(),
             serial: " ABC ".into(),
             ..Disk::default()
         };
-        assert_eq!(refusal(&disk, Some(0)), None);
-        assert!(refusal(&disk, Some(2)).is_some());
+        let other = ["0".to_string()];
+        let same = ["2".to_string()];
+        assert_eq!(refusal(&disk, Some(&other)), None);
+        assert!(refusal(&disk, Some(&same)).is_some());
         assert!(refusal(&disk, None).is_some());
         let system = Disk {
             system: true,
             ..disk.clone()
         };
-        assert!(refusal(&system, Some(0)).is_some());
+        assert!(refusal(&system, Some(&other)).is_some());
         assert_eq!(phrase(&disk), "ABC");
-        assert_eq!(phrase(&Disk::default()), "DISCO 0");
+        assert_eq!(phrase(&Disk::default()), "DISCO ");
     }
 }

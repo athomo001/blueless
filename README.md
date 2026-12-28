@@ -6,13 +6,14 @@
 
 <p align="center"><b>Español</b> · <a href="README.en.md">English</a></p>
 
-<p align="center">Recuperador de archivos borrados, libre y gratuito, para Windows.<br>
+<p align="center">Recuperador de archivos borrados, libre y gratuito, para Windows y Linux.<br>
 Sin muro de pago: lo que encuentra, lo puedes recuperar.</p>
 
 <p align="center">
   <a href="https://github.com/athomo001/blueless/releases/latest"><img src="https://img.shields.io/github/v/release/athomo001/blueless?label=versi%C3%B3n&color=0552ff" alt="Última versión"></a>
   <a href="https://github.com/athomo001/blueless/actions/workflows/release.yml"><img src="https://github.com/athomo001/blueless/actions/workflows/release.yml/badge.svg" alt="Estado de la publicación"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 y 11">
+  <img src="https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black" alt="Linux de 64 bits">
   <a href="#licencia"><img src="https://img.shields.io/badge/licencia-MIT%20o%20Apache--2.0-blue" alt="Licencia MIT o Apache 2.0"></a>
 </p>
 
@@ -63,9 +64,9 @@ Vista previa dentro del programa: imágenes, primera página de PDF y texto de d
 
 ## Instalación
 
-El instalador y el zip portable de cada versión están en *Releases*, con sus huellas en `SHA256.txt`. Aún no van firmados, así que Windows puede avisar al abrirlos.
+En Windows, el instalador y el zip portable de cada versión están en *Releases*, con sus huellas en `SHA256.txt`. Aún no van firmados, así que Windows puede avisar al abrirlos.
 
-En Linux hay tres paquetes:
+En Linux hay tres paquetes, que se publican junto a los de Windows:
 
 ```
 sudo apt install ./blueless_*.deb        # Debian, Ubuntu, Mint
@@ -82,7 +83,9 @@ Desde el código, con [Rust](https://rustup.rs) 1.92 o posterior:
 cargo build --release
 ```
 
-En `target\release` quedan la ventana (`blueless-gui`), la consola (`blueless`) y el borrado de discos (`blueless-disk`).
+En Linux hacen falta además las bibliotecas de desarrollo (en Debian y Ubuntu: `libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev`).
+
+En `target/release` quedan la ventana (`blueless-gui`), la consola (`blueless`) y el borrado de discos (`blueless-disk`).
 
 ## Consola
 

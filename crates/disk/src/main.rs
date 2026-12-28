@@ -1,6 +1,7 @@
 //! Borrado de discos (SPEC §5c). Programa aparte: el recuperador no contiene
 //! código que borre (BO-01). Borra con las herramientas de cada sistema.
 
+mod clone;
 mod linux;
 
 use std::io::{self, BufRead, Write};
@@ -12,6 +13,7 @@ const USAGE: &str = r"Uso (como administrador):
   blueless-disk rapido E:    formato rápido: LO BORRADO SE PUEDE RECUPERAR
   blueless-disk seguro E:    escribe ceros en todo el volumen y lo formatea
   blueless-disk ceros  2     escribe ceros en todo el disco número 2, tablas incluidas
+  blueless-disk clonar \\.\PhysicalDrive1 2   copia un disco encima del disco número 2
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
 
@@ -19,6 +21,7 @@ const USAGE_LINUX: &str = "Uso (con sudo; mira los nombres con lsblk):
   blueless-disk rapido /dev/sdb1    formato rápido: LO BORRADO SE PUEDE RECUPERAR
   blueless-disk seguro /dev/sdb1    escribe ceros en toda la partición y la formatea
   blueless-disk ceros  /dev/sdb     escribe ceros en todo el disco, tablas incluidas
+  blueless-disk clonar /dev/sdb /dev/sdc   copia un disco encima de otro
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
 
@@ -173,6 +176,8 @@ fn format_volume(target: &str, secure: bool) -> io::Result<()> {
     let mut command = Command::new("format.com");
     command.arg(target).arg(format!("/FS:{fs}"));
     command.arg(if secure { "/P:1" } else { "/Q" });
+    // Ya se confirmó arriba: que `format` no vuelva a preguntar (etiqueta, desmontar).
+    command.args(["/V:BLUELESS", "/X", "/Y"]);
     run_tool(&mut command)
 }
 
@@ -224,6 +229,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let windows = cfg!(windows);
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["clonar", source, target] => clone::clone(source, target),
         ["rapido", target] if windows => format_volume(target, false),
         ["seguro", target] if windows => format_volume(target, true),
         ["ceros", number] if windows && number.parse::<u32>().is_ok() => {

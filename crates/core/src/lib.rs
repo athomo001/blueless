@@ -1,5 +1,6 @@
 //! Motor de Blueless. Todo lo leído del origen es entrada hostil.
 
+pub mod audit;
 pub mod carve;
 pub mod ext;
 pub mod fat;

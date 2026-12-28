@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::audit;
 use crate::ntfs::{self, Found, State, Times};
 use crate::validate::{self, Verdict};
 use crate::{
@@ -847,15 +848,38 @@ fn used_ranges(img: &mut ImageFile) -> io::Result<Vec<(u64, u64)>> {
     Ok(merged)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyMode {
+    /// Todos los sectores; el archivo ocupa lo mismo que el origen.
+    Full,
+    /// Todos los sectores, sin ocupar sitio con los ceros (archivo disperso).
+    Compact,
+    /// Solo lo ocupado: **lo borrado queda fuera**.
+    UsedOnly,
+}
+
+/// Lo que se sabe al terminar una copia.
+pub struct Copied {
+    pub lost: u64,
+    pub sha256: String,
+    /// Última huella del registro de auditoría.
+    pub audit: String,
+}
+
+fn beside(path: &Path, extension: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(extension);
+    name.into()
+}
+
 /// Copia el origen a una imagen con su mapa; si ambos existen, continúa.
-/// Con `used_only` solo copia lo ocupado: **lo borrado queda fuera**.
-/// Devuelve los bytes ilegibles y la huella de la imagen.
+/// Deja junto a ella su huella (`.sha256`) y el registro de auditoría (`.audit.log`).
 pub fn make_image(
     source: &Path,
     dest: &Path,
-    used_only: bool,
+    mode: CopyMode,
     progress: &mut dyn FnMut(&str, u64, u64),
-) -> io::Result<(u64, String)> {
+) -> io::Result<Copied> {
     if unsafe_destination(source, dest) {
         return Err(io::Error::other(
             "destino inseguro: está en lo que se está copiando",
@@ -863,10 +887,11 @@ pub fn make_image(
     }
     let mut src = ImageFile::open(source)?;
     let total = src.len();
-    let mut map = dest.as_os_str().to_owned();
-    map.push(".map");
-    let map = Path::new(&map);
+    let used_only = mode == CopyMode::UsedOnly;
+    let map = beside(dest, ".map");
+    let map = map.as_path();
     let resume = !used_only && dest.exists() && map.exists();
+    let log = beside(dest, ".audit.log");
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(!resume)
@@ -888,8 +913,8 @@ pub fn make_image(
             .create_new(true)
             .open(map)?
             .write_all(image::mapfile(total, &[(0, total, b'?')]).as_bytes())?;
-        if used_only {
-            // Disperso: lo que no se copia no ocupa sitio en NTFS.
+        // Disperso: lo que no se escribe no ocupa sitio en NTFS.
+        if mode != CopyMode::Full {
             #[cfg(windows)]
             if !Command::new("fsutil")
                 .args(["sparse", "setflag"])
@@ -899,6 +924,8 @@ pub fn make_image(
             {
                 progress("Aviso: este destino no admite archivos dispersos", 0, total);
             }
+        }
+        if used_only {
             let used = used_ranges(&mut src)?;
             let mut at = 0;
             for &(from, n) in used.iter().chain(&[(total, 0)]) {
@@ -918,7 +945,18 @@ pub fn make_image(
     let data = out.try_clone()?;
     let mut draft = map.as_os_str().to_owned();
     draft.push(".tmp");
-    let bad = image::copy(&mut src, &mut out, &todo, &mut |phase, done, left| {
+    let program = std::env::current_exe().and_then(|exe| sha256(&exe));
+    audit::append(
+        &log,
+        &format!(
+            "{}: Blueless {} (binario {}), origen {}, {total} bytes, modo {mode:?}",
+            if resume { "Reanudada" } else { "Inicio" },
+            env!("CARGO_PKG_VERSION"),
+            program.as_deref().unwrap_or("desconocido"),
+            source.display(),
+        ),
+    )?;
+    let bad = image::copy(&mut src, &mut out, &todo, true, &mut |phase, done, left| {
         progress(phase, done, total);
         // Primero los datos, después el mapa que dice que están.
         data.sync_data()?;
@@ -927,9 +965,52 @@ pub fn make_image(
         fs::write(&draft, image::mapfile(total, &all))?;
         linux::give_back(Path::new(&draft));
         fs::rename(&draft, map)
-    })?;
+    });
+    let bad = match bad {
+        Ok(bad) => bad,
+        Err(e) => {
+            let stopped = e.kind() == io::ErrorKind::Interrupted;
+            audit::append(&log, &format!("No terminada: {e}"))?;
+            return Err(if stopped {
+                io::Error::other("Copia detenida. Para continuar, repite con el mismo destino")
+            } else {
+                e
+            });
+        }
+    };
     let lost = bad.iter().map(|b| b.1).sum();
-    Ok((lost, sha256(dest)?))
+    let hash = sha256(dest)?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let sidecar = beside(dest, ".sha256");
+    fs::write(&sidecar, format!("{hash}  {name}\n"))?;
+    linux::give_back(&sidecar);
+    let audit = audit::append(
+        &log,
+        &format!("Terminada: {lost} bytes ilegibles, SHA-256 {hash}"),
+    )?;
+    Ok(Copied {
+        lost,
+        sha256: hash,
+        audit,
+    })
+}
+
+/// FO-02: la imagen sigue igual que al copiarla y el registro no se alteró.
+pub fn verify_image(image: &Path) -> io::Result<String> {
+    let recorded = fs::read_to_string(beside(image, ".sha256"))?;
+    let hash = sha256(image)?;
+    if recorded.split_whitespace().next() != Some(hash.as_str()) {
+        return Err(io::Error::other("la imagen NO coincide con su SHA-256"));
+    }
+    if let Ok(log) = fs::read_to_string(beside(image, ".audit.log")) {
+        audit::check(&log)?;
+        if !log.contains(&hash) {
+            return Err(io::Error::other(
+                "el registro de auditoría es de otra imagen",
+            ));
+        }
+    }
+    Ok(hash)
 }
 
 /// Devuelve cuántos elementos quedaron incompletos o dañados.
@@ -1252,11 +1333,14 @@ mod tests {
         assert!(save_session(&source, &source, &items).is_err());
 
         let copy = dir.join("copia.img");
-        let (lost, hash) = make_image(&source, &copy, false, &mut |_, _, _| {}).unwrap();
-        assert_eq!((lost, hash), (0, sha256(&source).unwrap()));
+        let done = make_image(&source, &copy, CopyMode::Compact, &mut |_, _, _| {}).unwrap();
+        assert_eq!((done.lost, done.sha256), (0, sha256(&source).unwrap()));
+        assert_eq!(verify_image(&copy).unwrap(), sha256(&source).unwrap());
+        fs::write(&copy, b"cambiada").unwrap();
+        assert!(verify_image(&copy).is_err());
         // Solo datos: lo borrado no viaja.
         let used = dir.join("usado.img");
-        make_image(&source, &used, true, &mut |_, _, _| {}).unwrap();
+        make_image(&source, &used, CopyMode::UsedOnly, &mut |_, _, _| {}).unwrap();
         assert_ne!(sha256(&used).unwrap(), sha256(&source).unwrap());
         assert_eq!(fs::read(&source).unwrap(), img);
         fs::remove_dir_all(dir).unwrap();

@@ -4,16 +4,17 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use blueless_core::session::{self, Event, Options};
+use blueless_core::session::{self, CopyMode, Event, Options};
 use blueless_core::validate::{self, Verdict};
 use blueless_core::{ImageFile, diagnose};
 
 const USAGE: &str = r"Uso:
   blueless list                              (unidades y discos)
   blueless diagnose <origen>
-  blueless image    <origen> <destino.img> [--solo-datos]
+  blueless image    <origen> <destino.img> [--compacta | --solo-datos]
                                              (copiar primero un disco que falla; reanudable)
-  blueless hash     <archivo>                (SHA-256, para verificar una imagen)
+  blueless hash     <archivo>                (SHA-256)
+  blueless verify   <destino.img>            (¿sigue igual que al copiarla?)
   blueless scan     <origen> [--rapido]
   blueless recover  <origen> <carpeta> [--rapido]
   blueless check    <archivo>                (¿está íntegro o mezclado?)
@@ -29,8 +30,14 @@ macro_rules! say {
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let quick = args.iter().any(|a| a == "--rapido");
-    let used_only = args.iter().any(|a| a == "--solo-datos");
-    args.retain(|a| a != "--rapido" && a != "--solo-datos");
+    let mode = if args.iter().any(|a| a == "--solo-datos") {
+        CopyMode::UsedOnly
+    } else if args.iter().any(|a| a == "--compacta") {
+        CopyMode::Compact
+    } else {
+        CopyMode::Full
+    };
+    args.retain(|a| a != "--rapido" && a != "--solo-datos" && a != "--compacta");
     let path = |i: usize| Path::new(&args[i]);
     let result = match args
         .iter()
@@ -51,6 +58,10 @@ fn main() -> ExitCode {
             say!("{h}");
             0
         }),
+        [Some("verify"), _] => session::verify_image(path(1)).map(|h| {
+            say!("Coincide. SHA-256: {h}");
+            0
+        }),
         [Some(command @ ("recover" | "image")), _, _] => {
             let (source, dest) = (path(1), path(2));
             if session::unsafe_destination(source, dest) {
@@ -58,7 +69,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(4);
             }
             if *command == "image" {
-                make_image(source, dest, used_only)
+                make_image(source, dest, mode)
             } else {
                 run(source, Some(dest), !quick)
             }
@@ -163,15 +174,19 @@ fn run(source: &Path, dest: Option<&Path>, carve: bool) -> io::Result<usize> {
     Ok(failed)
 }
 
-fn make_image(source: &Path, dest: &Path, used_only: bool) -> io::Result<usize> {
-    if used_only {
+fn make_image(source: &Path, dest: &Path, mode: CopyMode) -> io::Result<usize> {
+    if mode == CopyMode::UsedOnly {
         eprintln!("AVISO: solo datos en uso. Lo borrado o formateado NO se copia.");
     }
-    let (lost, hash) = session::make_image(source, dest, used_only, &mut |phase, done, total| {
+    let copied = session::make_image(source, dest, mode, &mut |phase, done, total| {
         eprint!("\r{phase}: {}%   ", done * 100 / total.max(1));
     })?;
     eprintln!();
-    say!("Imagen creada. Ilegible: {lost} bytes.");
-    say!("SHA-256: {hash}");
-    Ok(usize::from(lost > 0))
+    say!("Imagen creada. Ilegible: {} bytes.", copied.lost);
+    say!("SHA-256: {}", copied.sha256);
+    say!(
+        "Huella final de la auditoría (anótala aparte): {}",
+        copied.audit
+    );
+    Ok(usize::from(copied.lost > 0))
 }

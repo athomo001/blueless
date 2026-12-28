@@ -101,7 +101,7 @@ blueless check    <archivo>
 
 `<origen>` es una imagen, una unidad como `\\.\E:` o un disco como `\\.\PhysicalDrive1` (como administrador). En Linux, `/dev/sdb1` o `/dev/sdb` (con `sudo`). `--rapido` mira solo la tabla de archivos.
 
-**Clonado:** `image` lee lo sano, al final rescata lo dañado y deja un mapa (`<destino.img>.map`) que debe quedarse junto a la imagen. Si se corta, repite la orden y continúa. Con `--solo-datos` ocupa menos, pero **no copia lo borrado ni lo formateado**.
+**Clonado:** `image` lee lo sano, al final rescata lo dañado y deja un mapa (`<destino.img>.map`) que debe quedarse junto a la imagen. Si se corta, repite la orden y continúa. Junto a la imagen quedan su SHA-256 y un registro de auditoría encadenado; `blueless verify <destino.img>` los comprueba. Con `--compacta` las zonas a ceros no ocupan sitio. Con `--solo-datos` ocupa menos, pero **no copia lo borrado ni lo formateado**.
 
 ## Estado de cada archivo
 
@@ -157,6 +157,15 @@ Nada de esto está hecho todavía.
 - Probar la versión de Linux en equipos y discos reales.
 
 ## Borrar discos
+
+En la ventana: pestaña **Borrar**. Llama a este mismo programa, así que pide las mismas confirmaciones. Clonar tiene su propia pestaña.
+
+Clonar de disco a disco, con verificación por lectura (**el destino se sobrescribe entero**):
+
+```
+blueless-disk clonar \\.\PhysicalDrive1 2    Windows: origen y número del disco de destino
+sudo blueless-disk clonar /dev/sdb /dev/sdc
+```
 
 `blueless-disk` es un programa aparte para destruir datos. Necesita administrador, muestra el disco, exige teclear su número de serie y se niega sobre el disco de Windows.
 

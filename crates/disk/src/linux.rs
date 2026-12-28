@@ -40,7 +40,7 @@ fn property(column: &str, device: &str) -> String {
 }
 
 /// Ruta real de lo que se va a borrar y, tras preguntar, permiso para hacerlo.
-fn confirm(target: &str, whole_disk: bool, what: &str) -> io::Result<String> {
+pub fn confirm(target: &str, whole_disk: bool, what: &str) -> io::Result<String> {
     let real = Path::new(target).canonicalize()?;
     if !is_block(&real) {
         return Err(io::Error::other(

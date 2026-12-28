@@ -4,6 +4,7 @@ pub mod carve;
 pub mod ext;
 pub mod fat;
 pub mod image;
+pub mod linux;
 mod lznt1;
 pub mod ntfs;
 pub mod rebuild;
@@ -51,7 +52,7 @@ pub trait BlockSource {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 }
 
-/// Imagen en disco o volumen crudo de Windows (`\\.\E:`, requiere administrador).
+/// Imagen en disco o dispositivo crudo (`\\.\E:`, `/dev/sdb`; requiere administrador).
 pub struct ImageFile {
     file: File,
     len: u64,

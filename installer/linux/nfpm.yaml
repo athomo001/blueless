@@ -1,0 +1,54 @@
+# Paquetes .deb y .rpm. Lo usa empaquetar.sh desde la raíz del proyecto.
+name: blueless
+arch: amd64
+version: ${VERSION}
+maintainer: Proyecto Blueless
+description: Recupera archivos borrados sin escribir en el origen.
+homepage: https://github.com/athomo001/Blueless
+license: MIT OR Apache-2.0
+contents:
+  - src: target/release/blueless
+    dst: /usr/bin/blueless
+  - src: target/release/blueless-gui
+    dst: /usr/bin/blueless-gui
+  - src: target/release/blueless-disk
+    dst: /usr/bin/blueless-disk
+  - src: installer/linux/blueless.desktop
+    dst: /usr/share/applications/blueless.desktop
+  - src: assets/logo/icono-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/blueless.png
+  - src: README.md
+    dst: /usr/share/doc/blueless/README.md
+  - src: LICENSE-MIT
+    dst: /usr/share/doc/blueless/LICENSE-MIT
+  - src: LICENSE-APACHE
+    dst: /usr/share/doc/blueless/LICENSE-APACHE
+overrides:
+  # La ventana carga estas bibliotecas al arrancar; `zenity` es el selector de
+  # archivos cuando se ejecuta como administrador.
+  deb:
+    depends:
+      - util-linux
+      - zenity
+      - pkexec | policykit-1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libgl1
+      - libx11-6
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+  rpm:
+    depends:
+      - util-linux
+      - zenity
+      - polkit
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libwayland-client
+      - mesa-libGL
+      - libX11
+      - libXcursor
+      - libXi
+      - libXrandr

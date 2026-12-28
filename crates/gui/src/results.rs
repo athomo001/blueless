@@ -181,13 +181,21 @@ fn openable(ext: &str) -> bool {
 
 /// Copia un archivo a `folder` y lo abre.
 fn open_copy(source: &Path, folder: &Path, item: &Item) -> std::io::Result<()> {
+    // Un archivo recuperado puede ser malicioso: en Linux no se abre como root.
+    if blueless_core::linux::caller().is_some() {
+        return Err(std::io::Error::other(
+            "con permisos de administrador no se abren archivos: recupéralo primero",
+        ));
+    }
     let _ = std::fs::remove_dir_all(folder);
     std::fs::create_dir_all(folder)?;
     // Nombre fijo: el del disco es entrada hostil.
     let path = folder.join(format!("vista.{}", extension(&item.path)));
     let mut img = ImageFile::open(source)?;
     session::export(&mut img, item, &mut std::fs::File::create_new(&path)?)?;
-    std::process::Command::new("explorer").arg(&path).spawn()?;
+    std::process::Command::new(crate::OPENER)
+        .arg(&path)
+        .spawn()?;
     Ok(())
 }
 

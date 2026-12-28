@@ -6,6 +6,11 @@ on:
     branches-ignore: [main]
   pull_request:
   workflow_call:
+    inputs:
+      version:
+        description: Versión de los paquetes de Linux
+        type: string
+        required: false
 
 jobs:
   linux:
@@ -21,6 +26,36 @@ jobs:
       - run: sudo apt-get install -y dosfstools exfatprogs
       - run: python3 pruebas/fat_real.py
       - run: python3 pruebas/ext_real.py
+      - run: python3 pruebas/linux_real.py
+
+  # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
+  # arranquen también en distribuciones que no estén al día.
+  paquetes:
+    needs: linux
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev desktop-file-utils rpm
+      - name: Versión
+        run: |
+          v="${{ inputs.version }}"
+          [ -n "$v" ] || v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          sed -i "s/^version = \".*\"/version = \"$v\"/" Cargo.toml
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - run: cargo update --workspace
+      - run: cargo build --release --locked
+      - run: bash installer/linux/empaquetar.sh
+      - name: Los paquetes se instalan y arrancan
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          blueless list
+          rpm -qpl dist/*.rpm
+          ./dist/*.AppImage --appimage-extract-and-run --consola list
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paquetes-linux
+          path: dist/
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest

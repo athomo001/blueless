@@ -1,0 +1,8 @@
+#!/bin/sh
+# El AppImage abre la ventana; con --consola, la herramienta de consola.
+aqui="$(dirname "$(readlink -f "$0")")"
+if [ "$1" = "--consola" ]; then
+    shift
+    exec "$aqui/usr/bin/blueless" "$@"
+fi
+exec "$aqui/usr/bin/blueless-gui" "$@"

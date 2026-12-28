@@ -31,7 +31,7 @@ No paywall: whatever it finds, you can recover.</p>
 > [!WARNING]
 > **Early version (0.0.1), barely tested on real disks.** Do not treat it as your only hope for data you cannot lose. Always recover to **a different disk**.
 
-**Platform:** Windows 10 and 11 only for now. A Linux version may come later.
+**Platform:** Windows 10 and 11, and 64-bit Linux (just added: not yet tried on real machines).
 
 The window (GUI) is currently in Spanish only; the labels below are quoted as they appear.
 
@@ -67,6 +67,17 @@ Built-in preview: images, the first page of a PDF and the text of documents. Vid
 
 The installer and portable zip of each version are in *Releases*, with their hashes in `SHA256.txt`. They are not code-signed yet, so Windows may warn you when opening them.
 
+On Linux there are three packages:
+
+```
+sudo apt install ./blueless_*.deb        # Debian, Ubuntu, Mint
+sudo dnf install ./blueless-*.rpm        # Fedora and similar
+chmod +x blueless-*.AppImage && ./blueless-*.AppImage            # any distribution, no install
+./blueless-*.AppImage --consola list     # the command line from the AppImage
+```
+
+Reading a disk needs privileges: in the window, "Reabrir como administrador"; on the command line, `sudo`. The AppImage has no disk eraser; it needs FUSE (or `--appimage-extract-and-run`) and, as administrator, `zenity` to choose files.
+
 From source, with [Rust](https://rustup.rs) 1.92 or later:
 
 ```
@@ -89,7 +100,7 @@ blueless hash     <file>
 blueless check    <file>
 ```
 
-`<source>` is an image, a drive such as `\\.\E:` or a disk such as `\\.\PhysicalDrive1` (as administrator). `--rapido` (quick) looks only at the file table.
+`<source>` is an image, a drive such as `\\.\E:` or a disk such as `\\.\PhysicalDrive1` (as administrator). On Linux, `/dev/sdb1` or `/dev/sdb` (with `sudo`). `--rapido` (quick) looks only at the file table.
 
 **Cloning:** `image` reads the healthy areas first, rescues the damaged ones at the end and writes a map (`<target.img>.map`) that must stay next to the image. If interrupted, run the same command again to resume. `--solo-datos` (data only) takes less space, but **does not copy anything deleted or formatted**.
 
@@ -146,7 +157,7 @@ None of this is done yet.
 - Fuzzing the on-disk parsers.
 - A public comparison using the NIST test cases.
 - Code signing for the installer and executables.
-- A Linux version (future).
+- Testing the Linux version on real machines and disks.
 
 ## Erasing disks
 
@@ -156,6 +167,14 @@ None of this is done yet.
 blueless-disk rapido E:    quick format: deleted data can be recovered
 blueless-disk seguro E:    zeros over the whole volume, then format
 blueless-disk ceros  2     zeros over the whole of disk 2, with verification
+```
+
+On Linux you pass the device (see `lsblk`); it refuses the system disk and anything mounted. The serial number is shown on screen right before it is asked for.
+
+```
+sudo blueless-disk rapido /dev/sdb1
+sudo blueless-disk seguro /dev/sdb1
+sudo blueless-disk ceros  /dev/sdb
 ```
 
 > [!CAUTION]
@@ -182,6 +201,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 python pruebas/dftt_ntfs.py   # public forensic image: 9 deleted files must come out identical
 python pruebas/fat_real.py    # Linux: creates FAT and exFAT volumes and deletes files
+python pruebas/ext_real.py    # Linux: the same with ext2, ext3 and ext4
+python pruebas/linux_real.py  # Linux: disk list, safe destination and erasing
 ```
 
 **Versions:** every code push to `main` runs the tests and, if they pass, publishes a new version. Changes that only touch documentation (`*.md`, `docs/`) do not create one. The patch number goes up automatically; to change series (0.1, 1.0), edit `version` in `Cargo.toml`.

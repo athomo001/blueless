@@ -22,7 +22,7 @@ const KINDS: [(&str, &[&str]); 5] = [
     (
         "Fotos",
         &[
-            "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "nef", "bmp", "tif",
+            "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "cr3", "nef", "bmp", "tif",
         ],
     ),
     (
@@ -31,8 +31,14 @@ const KINDS: [(&str, &[&str]); 5] = [
             "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "odt", "ods", "odp", "txt",
         ],
     ),
-    ("Música", &["mp3", "wav", "flac", "m4a", "ogg", "wma"]),
-    ("Vídeos", &["mp4", "mov", "avi", "mkv", "wmv", "mpg"]),
+    (
+        "Música",
+        &["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma"],
+    ),
+    (
+        "Vídeos",
+        &["mp4", "mov", "avi", "mkv", "webm", "3gp", "wmv", "mpg"],
+    ),
 ];
 
 /// Icono y color: el estado nunca se dice solo con color.
@@ -174,6 +180,59 @@ impl App {
             Message::Finished(session::restore(&source, &items, &dest, report).map_err(explain))
         });
         self.restoring = true;
+    }
+
+    /// Guardar en otro disco lo encontrado, para no tener que escanear otra vez.
+    fn save_session(&mut self) {
+        let Some((source, _)) = self.source.clone() else {
+            return;
+        };
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("Sesión de Blueless", &["blueless"])
+            .set_file_name("busqueda.blueless")
+            .save_file()
+        else {
+            return;
+        };
+        match session::save_session(&file, &source, self.results.items()) {
+            Ok(()) => self.status = "Sesión guardada".into(),
+            Err(e) => self.warnings.push(explain(e)),
+        }
+    }
+
+    fn open_session(&mut self, ctx: &egui::Context) {
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("Sesión de Blueless", &["blueless"])
+            .pick_file()
+        else {
+            return;
+        };
+        let (source, items) = match session::load_session(&file) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                self.warnings = vec![explain(e)];
+                return;
+            }
+        };
+        let mut results = Results::new(source.clone(), ctx.clone());
+        for item in items {
+            results.push(item);
+        }
+        self.source = Some((source.clone(), source.display().to_string()));
+        self.results = results;
+        self.dest = None;
+        self.engine = None;
+        self.restoring = false;
+        self.copying = false;
+        self.paused = false;
+        self.warnings.clear();
+        self.penguin = Penguin::default();
+        self.penguin.set(Mood::Done);
+        (self.done, self.total) = (1, 1);
+        self.took = Some(Duration::ZERO);
+        self.finished = Some(Ok(0));
+        self.status = "Sesión abierta. Marca lo que quieras recuperar".into();
+        self.screen = Screen::Scan;
     }
 
     /// Lanza el motor en su hilo.
@@ -322,6 +381,9 @@ impl App {
             .color(SOFT),
         );
         self.mascot(ui);
+        for warning in &self.warnings {
+            ui.colored_label(AMBER, format!("⚠ {warning}"));
+        }
         let mut chosen = None;
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 48.0)
@@ -344,6 +406,9 @@ impl App {
             {
                 let label = path.display().to_string();
                 chosen = Some((path, label));
+            }
+            if ui.button("Abrir sesión guardada…").clicked() {
+                self.open_session(ui.ctx());
             }
             if ui.button("Actualizar lista").clicked() {
                 self.sources = session::sources();
@@ -451,6 +516,7 @@ impl App {
     }
 
     fn restart(&mut self) {
+        self.warnings.clear();
         self.screen = Screen::Source;
         self.engine = None;
         self.results = Results::default();
@@ -547,6 +613,13 @@ impl App {
                         if ui.button("Empezar otra vez").clicked() {
                             self.restart();
                         }
+                    }
+                    if ui
+                        .add_enabled(self.results.len() > 0, egui::Button::new("Guardar sesión…"))
+                        .on_hover_text("Para recuperar otro día sin volver a escanear")
+                        .clicked()
+                    {
+                        self.save_session();
                     }
                     ui.checkbox(&mut self.still, "Reducir movimiento");
                 });

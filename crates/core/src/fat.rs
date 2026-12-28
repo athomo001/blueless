@@ -2,8 +2,10 @@
 //! Recorre el árbol y después barre el volumen en busca de carpetas huérfanas,
 //! que es lo que queda tras un formato rápido.
 
+use crate::ntfs::Times;
 use std::collections::HashSet;
 use std::io;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ntfs::{Data, Found, Geometry, Scan, State};
 use crate::validate::signature;
@@ -245,6 +247,43 @@ struct Entry {
     size: u64,
     valid: u64,
     contiguous: bool, // exFAT NoFatChain
+    times: Times,
+}
+
+/// Fecha y hora de DOS (año desde 1980, segundos de dos en dos).
+fn dos_time(date: u16, time: u16) -> Option<SystemTime> {
+    let (year, month, day) = (
+        u64::from(date >> 9) + 1980,
+        u64::from(date >> 5 & 15),
+        u64::from(date & 31),
+    );
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    // Días desde 1970 con el año empezando en marzo (algoritmo de H. Hinnant).
+    let y = year - u64::from(month < 3);
+    let yoe = y % 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = y / 400 * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let secs =
+        u64::from(time >> 11) * 3600 + u64::from(time >> 5 & 63) * 60 + u64::from(time & 31) * 2;
+    UNIX_EPOCH.checked_add(Duration::from_secs(days * 86_400 + secs))
+}
+
+/// exFAT: marca de tiempo de 32 bits y su zona en cuartos de hora.
+fn exfat_time(stamp: u32, zone: u8) -> Option<SystemTime> {
+    let at = dos_time((stamp >> 16) as u16, stamp as u16)?;
+    if zone & 0x80 == 0 {
+        return Some(at);
+    }
+    // Siete bits con signo.
+    let quarters = i64::from(((zone << 1) as i8) >> 1);
+    let shift = Duration::from_secs(quarters.unsigned_abs() * 900);
+    if quarters < 0 {
+        at.checked_add(shift)
+    } else {
+        at.checked_sub(shift)
+    }
 }
 
 fn utf16(units: &[u16]) -> String {
@@ -308,6 +347,11 @@ fn fat_entries(dir: &[u8]) -> Vec<Entry> {
             size,
             valid: size,
             contiguous: false,
+            times: Times {
+                created: dos_time(u16le(e, 16), u16le(e, 14)),
+                modified: dos_time(u16le(e, 24), u16le(e, 22)),
+                local: true,
+            },
         });
     }
     out
@@ -361,6 +405,11 @@ fn exfat_entries(dir: &[u8]) -> Vec<Entry> {
             size: u64le(stream, 24),
             valid: u64le(stream, 8),
             contiguous: stream[1] & 2 != 0,
+            times: Times {
+                created: exfat_time(u32le(&set, 8), set[22]),
+                modified: exfat_time(u32le(&set, 12), set[23]),
+                local: set[23] & 0x80 == 0,
+            },
         });
     }
     out
@@ -564,6 +613,7 @@ impl Walk<'_> {
                 size: self.v.heap.cluster,
                 valid: 0,
                 contiguous: self.v.bits == 64,
+                times: Times::default(),
             };
             let data = self.folder(&e);
             self.walk(&data, &format!("_huerfanos_{n}"), true, 1);
@@ -609,6 +659,7 @@ impl Walk<'_> {
                     initialized: e.valid.min(e.size),
                     geometry: self.v.heap,
                     unit: 0,
+                    times: e.times,
                 });
             }
         }
@@ -820,6 +871,19 @@ pub(crate) mod tests {
             img[e + 28..e + 32].copy_from_slice(&size.to_le_bytes());
         }
         Mem(img)
+    }
+
+    #[test]
+    fn dos_dates_become_real_dates() {
+        // 2024-03-01 12:30:10, el día siguiente a un 29 de febrero.
+        let date = (44 << 9) | (3 << 5) | 1;
+        let time = (12 << 11) | (30 << 5) | 5;
+        let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        assert_eq!(dos_time(date, time), at(1_709_296_210));
+        assert_eq!(dos_time(0, 0), None);
+        // La misma hora dicha en UTC-3.
+        let stamp = u32::from(date) << 16 | u32::from(time);
+        assert_eq!(exfat_time(stamp, 0x80 | (0x80 - 12)), at(1_709_307_010));
     }
 
     #[test]

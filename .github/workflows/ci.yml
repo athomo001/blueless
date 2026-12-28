@@ -20,6 +20,7 @@ jobs:
       - run: python3 pruebas/dftt_ntfs.py
       - run: sudo apt-get install -y dosfstools exfatprogs
       - run: python3 pruebas/fat_real.py
+      - run: python3 pruebas/ext_real.py
 
   windows:
     runs-on: windows-latest

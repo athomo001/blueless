@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{BlockSource, salvage, u16le, u32le, u64le};
 
 const CHUNK: usize = 1 << 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     /// Clusters libres. Sin validar el contenido todavía.
     Probable,
@@ -24,14 +25,30 @@ pub enum State {
     Incomplete,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Data {
     Resident(Vec<u8>),
     /// (cluster, cantidad); `None` es un hueco *sparse*.
     Runs(Vec<(Option<u64>, u64)>),
 }
 
-#[derive(Debug, Clone)]
+/// Fechas originales de un archivo.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Times {
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    /// FAT guarda la hora local sin decir de qué zona.
+    pub(crate) local: bool,
+}
+
+/// FILETIME: centenas de nanosegundo desde 1601.
+fn filetime(t: u64) -> Option<SystemTime> {
+    let since = t.checked_sub(116_444_736_000_000_000)?;
+    let secs = Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100);
+    UNIX_EPOCH.checked_add(secs)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     pub path: String,
     pub stream: Option<String>,
@@ -42,9 +59,15 @@ pub struct Found {
     pub(crate) geometry: Geometry,
     /// Clusters por unidad de compresión; 0 si no está comprimido.
     pub(crate) unit: u64,
+    pub times: Times,
 }
 
 impl Found {
+    /// Lo que viene de una sesión guardada no debe poder romper la extracción.
+    pub(crate) fn sane(&self) -> bool {
+        self.geometry.cluster.is_power_of_two() && self.unit <= 256
+    }
+
     /// Tramos del origen (posición, longitud) que ocupa el contenido.
     pub fn ranges(&self) -> Vec<(u64, u64)> {
         let Data::Runs(runs) = &self.data else {
@@ -86,9 +109,10 @@ struct Record {
     name: Option<(u64, u16, String, u8)>, // padre, secuencia del padre, nombre, espacio
     attrs: Vec<Attr>,
     reparse: bool,
+    times: Times,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Geometry {
     pub(crate) start: u64,
     pub(crate) size: u64,
@@ -187,6 +211,14 @@ fn attribute(a: &[u8], record: &mut Record) -> Option<()> {
         a.get(at..)?.get(..len)
     };
     match kind {
+        0x10 if resident => {
+            let c = content()?;
+            record.times = Times {
+                created: filetime(u64le(c.get(..8)?, 0)),
+                modified: filetime(u64le(c.get(8..16)?, 0)),
+                local: false,
+            };
+        }
         0x30 if resident => {
             let c = content()?;
             let name = c.get(66..66 + usize::from(*c.get(64)?) * 2)?;
@@ -254,6 +286,7 @@ fn parse(mut r: Vec<u8>, offset: u64) -> Option<Record> {
         name: None,
         attrs: Vec::new(),
         reparse: false,
+        times: Times::default(),
     };
     let mut at = usize::from(u16le(&r, 20));
     while at + 24 <= r.len() && u32le(&r, at) != 0xFFFF_FFFF {
@@ -740,6 +773,7 @@ fn scan_with(
                 initialized: first.initialized,
                 geometry: g,
                 unit: if packed { first.unit } else { 0 },
+                times: r.times,
             });
         }
     }

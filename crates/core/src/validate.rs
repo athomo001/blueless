@@ -33,7 +33,14 @@ pub fn signature(name: &str, head: &[u8]) -> Option<bool> {
         "gif" => starts(b"GIF8"),
         "pdf" => starts(b"%PDF"),
         "mp3" => starts(b"ID3") || (head.len() > 1 && head[0] == 0xFF && head[1] >= 0xE0),
-        "mp4" | "m4a" | "mov" => head.get(4..8).is_some_and(|t| {
+        "bmp" => starts(b"BM"),
+        "ogg" | "opus" => starts(b"OggS"),
+        "tif" | "tiff" | "cr2" | "nef" => starts(b"II*\0") || starts(b"MM\0*"),
+        "wmv" | "wma" => starts(&ASF),
+        "mkv" | "webm" => starts(b"\x1A\x45\xDF\xA3"),
+        "7z" => starts(b"7z\xBC\xAF\x27\x1C"),
+        "sqlite" => starts(b"SQLite format 3\0"),
+        "mp4" | "m4a" | "mov" | "heic" | "3gp" | "cr3" => head.get(4..8).is_some_and(|t| {
             [b"ftyp", b"moov", b"mdat", b"wide", b"free"]
                 .iter()
                 .any(|k| t == *k)
@@ -65,7 +72,11 @@ pub fn check(name: &str, data: &[u8]) -> Verdict {
         "jpg" | "jpeg" => jpeg(data),
         "mp3" => mp3(data),
         "pdf" => pdf(data),
-        "mp4" | "m4a" | "mov" => boxes(data),
+        "mp4" | "m4a" | "mov" | "heic" | "3gp" | "cr3" => boxes(data),
+        "gif" => {
+            length("gif", data).map_or(Broken("GIF cortado"), |n| trailing(&data[n..], Consistent))
+        }
+        "ogg" | "opus" => ogg(data),
         "wav" | "avi" => riff(data),
         _ => Unknown,
     }
@@ -228,6 +239,139 @@ pub(crate) fn audio(d: &[u8]) -> bool {
     })
 }
 
+/// Identificador con el que empiezan WMV y WMA.
+pub(crate) const ASF: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+
+/// Los bloques de GIF van precedidos de su largo y acaban en uno vacío.
+fn gif_blocks(d: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let n = usize::from(*d.get(at)?);
+        at += 1 + n;
+        if n == 0 {
+            return Some(at);
+        }
+    }
+}
+
+fn gif(d: &[u8]) -> Option<usize> {
+    let palette = |flags: u8| match flags & 0x80 {
+        0 => 0,
+        _ => 3usize << ((flags & 7) + 1),
+    };
+    let mut at = 13 + palette(*d.get(10)?);
+    loop {
+        match *d.get(at)? {
+            0x3B => return Some(at + 1),
+            0x21 => at = gif_blocks(d, at + 2)?,
+            // Imagen: descriptor, paleta propia, tamaño de código y datos.
+            0x2C => at = gif_blocks(d, at + 11 + palette(*d.get(at + 9)?))?,
+            _ => return None,
+        }
+    }
+}
+
+/// Largo de la página Ogg que empieza en `at`.
+fn ogg_page(d: &[u8], at: usize) -> Option<usize> {
+    if d.get(at..at + 5)? != b"OggS\0" {
+        return None;
+    }
+    let segments = usize::from(*d.get(at + 26)?);
+    let table = d.get(at + 27..at + 27 + segments)?;
+    let len = 27 + segments + table.iter().map(|&b| usize::from(b)).sum::<usize>();
+    d.get(at..at + len).map(|_| len)
+}
+
+/// CRC de Ogg, calculado con su propio campo a cero.
+pub(crate) fn ogg_crc(page: &[u8]) -> u32 {
+    page.iter().enumerate().fold(0u32, |mut c, (i, &b)| {
+        let b = if (22..26).contains(&i) { 0 } else { b };
+        c ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            c = (c << 1) ^ if c & 0x8000_0000 != 0 { 0x04C1_1DB7 } else { 0 };
+        }
+        c
+    })
+}
+
+fn ogg(d: &[u8]) -> Verdict {
+    let mut at = 0;
+    while let Some(n) = ogg_page(d, at) {
+        let page = &d[at..at + n];
+        if le32(page, 22) != Some(ogg_crc(page) as usize) {
+            return Broken("la suma de control no cuadra: contenido mezclado");
+        }
+        at += n;
+    }
+    match at {
+        0 => Broken(NOT_THIS_TYPE),
+        _ => trailing(&d[at..], Verified),
+    }
+}
+
+/// TIFF y los RAW que lo usan (CR2, NEF): hasta donde llega lo que sus tablas señalan.
+fn tiff(d: &[u8]) -> Option<usize> {
+    let little = d.starts_with(b"II");
+    let short = |at: usize| {
+        let b: [u8; 2] = d.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(usize::from(if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }))
+    };
+    let long = |at: usize| if little { le32(d, at) } else { be32(d, at) };
+    let mut tables = vec![long(4)?];
+    let mut end = 8;
+    let mut next = 0;
+    // Tope de tablas: una que se apunte a sí misma no puede dar vueltas sin fin.
+    while next < tables.len() && next < 64 {
+        let ifd = tables[next];
+        next += 1;
+        let count = short(ifd)?;
+        if count == 0 || count > 512 {
+            return None;
+        }
+        end = end.max(ifd.checked_add(6 + 12 * count)?);
+        let (mut offsets, mut sizes) = (Vec::new(), Vec::new());
+        for entry in (0..count).map(|i| ifd + 2 + 12 * i) {
+            let (tag, kind, n) = (short(entry)?, short(entry + 2)?, long(entry + 4)?);
+            let width = *[0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4].get(kind)?;
+            let total = n.checked_mul(width)?;
+            let at = if total <= 4 {
+                entry + 8
+            } else {
+                let at = long(entry + 8)?;
+                end = end.max(at.checked_add(total)?);
+                at
+            };
+            if !matches!(tag, 273 | 279 | 324 | 325 | 330 | 513 | 514 | 34665 | 34853) {
+                continue;
+            }
+            let values = (0..n.min(1 << 16))
+                .map(|i| match width {
+                    2 => short(at + 2 * i),
+                    _ => long(at + 4 * i),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            match tag {
+                273 | 324 | 513 => offsets.extend(values),
+                279 | 325 | 514 => sizes.extend(values),
+                _ => tables.extend(values),
+            }
+        }
+        for (at, size) in offsets.into_iter().zip(sizes) {
+            end = end.max(at.checked_add(size)?);
+        }
+        let following = long(ifd + 2 + 12 * count)?;
+        if following != 0 {
+            tables.push(following);
+        }
+    }
+    Some(end)
+}
+
 /// Largo del archivo que empieza en `d`, según su propia estructura. `None` si
 /// todavía no se ve el final (o no lo tiene).
 pub(crate) fn length(ext: &str, d: &[u8]) -> Option<usize> {
@@ -306,6 +450,19 @@ pub(crate) fn length(ext: &str, d: &[u8]) -> Option<usize> {
             at
         }
         "riff" => le32(d, 4)?.checked_add(8)?,
+        "gif" => gif(d)?,
+        "tif" => tiff(d)?,
+        "ogg" => {
+            let mut at = 0;
+            loop {
+                let n = ogg_page(d, at)?;
+                let last = d[at + 5] & 4 != 0;
+                at += n;
+                if last {
+                    break at;
+                }
+            }
+        }
         "mp3" => {
             let size = d
                 .get(6..10)?

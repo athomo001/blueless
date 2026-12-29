@@ -24,7 +24,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="blueless-nist-") as temporal:
             imagen, salida = Path(temporal) / "imagen.dd", Path(temporal) / "salida"
             try:
-                with urllib.request.urlopen(f"{BASE}{nombre}.dd.bz2", timeout=60) as r:
+                # NIST responde 403 al identificador por defecto de Python.
+                pedido = urllib.request.Request(f"{BASE}{nombre}.dd.bz2", headers={"User-Agent": "generic-client"})
+                with urllib.request.urlopen(pedido, timeout=60) as r:
                     imagen.write_bytes(bz2.decompress(r.read()))
             except (OSError, ValueError) as e:  # no todas las combinaciones existen
                 print(f"== {nombre}: no disponible ({e})")
@@ -47,6 +49,8 @@ def main():
     print(tabla)
     if resumen := os.environ.get("GITHUB_STEP_SUMMARY"):
         Path(resumen).write_text(f"## NIST\n\n{tabla}\n", encoding="utf-8")
+    if len(filas) == 2:
+        sys.exit("No se descargó ninguna imagen: no se midió nada.")
 
 
 if __name__ == "__main__":

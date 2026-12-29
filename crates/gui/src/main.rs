@@ -558,7 +558,12 @@ impl App {
                     .button(tr!("Abrir imagen de disco…", "Open disk image…"))
                     .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter(tr!("Imagen", "Image"), &["img", "dd", "raw", "bin"])
+                    .add_filter(
+                        tr!("Imagen", "Image"),
+                        &[
+                            "img", "dd", "raw", "bin", "vhd", "vhdx", "vmdk", "qcow2", "vdi", "e01",
+                        ],
+                    )
                     .add_filter(tr!("Cualquier archivo", "Any file"), &["*"])
                     .pick_file()
             {
@@ -809,6 +814,8 @@ impl App {
             if ui.add_enabled(!busy, button).clicked()
                 && let Some(dest) = rfd::FileDialog::new()
                     .set_file_name("disco.img")
+                    .add_filter(tr!("Imagen", "Image"), &["img", "dd"])
+                    .add_filter(tr!("Comprimida (E01)", "Compressed (E01)"), &["E01"])
                     .save_file()
             {
                 self.copy(ui.ctx(), dest, self.mode);

@@ -35,6 +35,22 @@ jobs:
         if: success() || failure()
       - run: python3 pruebas/sistemas_linux.py
         if: success() || failure()
+      - run: python3 pruebas/disco_danado.py
+        if: success() || failure()
+      - run: sudo apt-get install -y qemu-utils ewf-tools
+        if: success() || failure()
+      - run: python3 pruebas/contenedores.py
+        if: success() || failure()
+      - run: sudo apt-get install -y ffmpeg
+        if: success() || failure()
+      # Nueva: mide y avisa sin bloquear hasta que haya pasado una vez.
+      - run: python3 pruebas/reparar_video.py
+        if: success() || failure()
+        continue-on-error: true
+      - run: sudo apt-get install -y ntfs-3g
+        if: success() || failure()
+      - run: python3 pruebas/arranque.py
+        if: success() || failure()
 
   # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
   # arranquen también en distribuciones que no estén al día.
@@ -75,6 +91,9 @@ jobs:
         if: success() || failure()
       - run: python pruebas/versiones_windows.py
         if: success() || failure()
+      - run: python pruebas/catalogo_windows.py
+        if: success() || failure()
+        continue-on-error: true
 
   # RS-03: todo lo leído es hostil. Unos minutos por ejecución; la campaña de 24 h
   # (CA-05) queda para antes de publicar.
@@ -84,7 +103,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo install cargo-fuzz --locked
-      - run: sudo apt-get update && sudo apt-get install -y dosfstools exfatprogs ntfs-3g hfsprogs
+      - run: sudo apt-get update && sudo apt-get install -y dosfstools exfatprogs ntfs-3g hfsprogs qemu-utils
       - name: Volúmenes pequeños de partida, para llegar dentro de los parsers
         run: |
           mkdir -p fuzz/corpus/origen
@@ -96,6 +115,8 @@ jobs:
           mkntfs -F -Q -s 512 -c 512 ntfs
           mkfs.ext4 -q -F ext4
           mkfs.hfsplus hfs
+          qemu-img convert -f raw -O qcow2 -c ext4 qcow2
+          qemu-img convert -f raw -O vmdk ext4 vmdk
       - run: cargo +nightly fuzz run origen -- -max_total_time=240 -max_len=1100000 -rss_limit_mb=4096
       - run: cargo +nightly fuzz run contenido -- -max_total_time=120
       - uses: actions/upload-artifact@v4
@@ -114,10 +135,15 @@ jobs:
       - uses: actions/checkout@v5
       - run: python3 pruebas/nist.py
 
+  # No bloquea: GitHub a veces no asigna máquina de macOS.
   macos:
     runs-on: macos-latest
+    continue-on-error: true
     env:
       BLUELESS_LANG: es
     steps:
       - uses: actions/checkout@v5
       - run: python3 pruebas/apfs_macos.py
+      # La ventana y el borrador también tienen que compilar aquí.
+      - run: cargo build -p blueless-gui -p blueless-disk
+        if: success() || failure()

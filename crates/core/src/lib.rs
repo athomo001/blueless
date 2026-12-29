@@ -2,8 +2,10 @@
 
 pub mod apfs;
 pub mod audit;
+pub mod boot;
 pub mod btrfs;
 pub mod carve;
+mod container;
 pub mod ext;
 pub mod fat;
 pub mod hfs;
@@ -12,6 +14,7 @@ pub mod lang;
 pub mod linux;
 pub mod luks;
 mod lznt1;
+pub mod mp4fix;
 pub mod ntfs;
 mod pool;
 pub mod rebuild;
@@ -19,6 +22,7 @@ pub mod session;
 pub mod shadow;
 mod sweep;
 mod title;
+pub mod usn;
 pub mod validate;
 pub mod xfs;
 
@@ -88,6 +92,8 @@ pub struct ImageFile {
     bad: Vec<(u64, u64)>,
     /// Si el origen son varios discos, se lee de ellos y no de `file`.
     set: Option<Box<dyn BlockSource>>,
+    /// Linux: el mismo dispositivo sin caché, con su tamaño de sector.
+    direct: Option<(File, u64)>,
 }
 
 impl ImageFile {
@@ -101,6 +107,7 @@ impl ImageFile {
                 align: 1,
                 bad: Vec::new(),
                 set: Some(Box::new(opened)),
+                direct: None,
             });
         }
         if path.to_string_lossy().starts_with("conjunto:") {
@@ -115,6 +122,7 @@ impl ImageFile {
                 align: 1,
                 bad: Vec::new(),
                 set: Some(Box::new(set)),
+                direct: None,
             });
         }
         let mut file = File::open(path)?; // File::open es solo lectura
@@ -126,9 +134,15 @@ impl ImageFile {
                 align: 4096,
                 bad: Vec::new(),
                 set: None,
+                direct: None,
             });
         }
-        let len = file.seek(SeekFrom::End(0))?;
+        // Un disco virtual o un E01 se lee como el disco que lleva dentro.
+        let inside = container::open(path)?;
+        let len = match &inside {
+            Some(disk) => disk.len(),
+            None => file.seek(SeekFrom::End(0))?,
+        };
         let mut map = path.as_os_str().to_owned();
         map.push(".map");
         let bad = match std::fs::read_to_string(map) {
@@ -141,9 +155,60 @@ impl ImageFile {
             len,
             align: 1,
             bad,
-            set: None,
+            set: inside.map(|disk| Box::new(disk) as Box<dyn BlockSource>),
+            direct: open_direct(path),
         })
     }
+}
+
+/// Lee sin pasar por la caché: posición, tamaño y memoria alineados al sector.
+fn read_direct(file: &mut File, sector: u64, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let start = offset - offset % sector;
+    let size = ((offset + buf.len() as u64).next_multiple_of(sector) - start) as usize;
+    let mut memory = vec![0; size + 4096];
+    let skip = (4096 - memory.as_ptr() as usize % 4096) % 4096;
+    let aligned = &mut memory[skip..skip + size];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(aligned)?;
+    buf.copy_from_slice(&aligned[(offset - start) as usize..][..buf.len()]);
+    Ok(())
+}
+
+/// Solo para dispositivos de bloques de Linux; si algo falla, se sigue con caché.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn open_direct(path: &Path) -> Option<(File, u64)> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    // `O_DIRECT` no vale lo mismo en todas las arquitecturas.
+    const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
+        0o200000
+    } else {
+        0o40000
+    };
+    if !std::fs::metadata(path).ok()?.file_type().is_block_device() {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECT)
+        .open(path)
+        .ok()?;
+    // Un disco de sectores de 4096 rechaza leer 512.
+    let sector = match read_direct(&mut file, 512, 512, &mut [0; 512]) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => 4096,
+        _ => 512,
+    };
+    Some((file, sector))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn open_direct(_: &Path) -> Option<(File, u64)> {
+    None
 }
 
 /// Un dispositivo no informa su tamaño con `seek`: se busca el último bloque legible.
@@ -184,9 +249,6 @@ impl BlockSource for ImageFile {
         self.len
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if let Some(set) = &mut self.set {
-            return set.read_at(offset, buf);
-        }
         let stop = offset.saturating_add(buf.len() as u64);
         // Las posiciones salen del disco: una absurda es un error, no un desbordamiento.
         if stop > self.len {
@@ -202,16 +264,25 @@ impl BlockSource for ImageFile {
                 "range that could not be copied from the original disk"
             )));
         }
+        if let Some(set) = &mut self.set {
+            return set.read_at(offset, buf);
+        }
         let start = offset - offset % self.align;
         let end = (offset + buf.len() as u64).next_multiple_of(self.align);
         self.file.seek(SeekFrom::Start(start))?;
-        if start == offset && end == offset + buf.len() as u64 {
-            return self.file.read_exact(buf);
+        let read = if start == offset && end == offset + buf.len() as u64 {
+            self.file.read_exact(buf)
+        } else {
+            let mut wide = vec![0; (end - start) as usize];
+            self.file.read_exact(&mut wide).map(|()| {
+                buf.copy_from_slice(&wide[(offset - start) as usize..][..buf.len()]);
+            })
+        };
+        // Con caché, un sector malo arrastra a sus vecinos sanos (IM-03).
+        match (read, &mut self.direct) {
+            (Err(_), Some((file, sector))) => read_direct(file, *sector, offset, buf),
+            (read, _) => read,
         }
-        let mut wide = vec![0; (end - start) as usize];
-        self.file.read_exact(&mut wide)?;
-        buf.copy_from_slice(&wide[(offset - start) as usize..][..buf.len()]);
-        Ok(())
     }
     fn parts(&self) -> Option<Vec<(u64, u64)>> {
         self.set.as_ref()?.parts()

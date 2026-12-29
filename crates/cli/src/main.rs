@@ -8,26 +8,30 @@ use std::process::ExitCode;
 use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{ImageFile, diagnose, luks, shadow};
+use blueless_core::{ImageFile, diagnose, image, luks, mp4fix, shadow, usn};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
   blueless diagnose <origen>
   blueless image    <origen> <destino.img> [--compacta | --solo-datos] [--caso "texto"]
                                              (copiar primero un disco que falla; reanudable)
+                                             (destino .E01: comprimida)
   blueless hash     <archivo>                (SHA-256)
   blueless verify   <destino.img>            (¿sigue igual que al copiarla?)
-  blueless scan     <origen> [--rapido] [--tipos jpg,pdf]
+  blueless scan     <origen> [--rapido] [--tipos jpg,pdf] [--sesion <sesion>] [--json]
   blueless recover  <origen> <carpeta> [--rapido]
-  blueless show     <sesion> [texto]         (lo que encontró un `scan --sesion <sesion>`)
-  blueless restore  <sesion> <carpeta> [texto]  (lo recupera sin volver a buscar)
+  blueless show     <sesion> [texto] [--state probable,dudoso] [--json]
+  blueless restore  <sesion> <carpeta> [texto] [--state ...]  (lo recupera sin volver a buscar)
   blueless versiones E: <carpeta>            (Windows: desde las instantáneas; administrador)
+  blueless catalogo <origen>                 (NTFS: qué se borró y cuándo, según su diario)
+  blueless reparar  <roto.mp4> <sano.mp4> <nuevo.mp4>  (vídeo cortado; el sano, de la misma cámara)
   blueless check    <archivo>                (¿está íntegro o mezclado?)
-El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
+El origen es una imagen (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
 Varios discos de un RAID o LVM de Linux: conjunto:a.img,b.img,c.img
 Cifrado LUKS: luks:<origen> (pide la contraseña)
---rapido mira solo la tabla de archivos."#;
+image admite --reintentos <n> y --lenta <segundos> para discos dañados.
+--rapido mira solo la tabla de archivos; sin él ya se busca tras un formato."#;
 
 /// Como `println!`, pero cerrar la tubería no corta una recuperación a medias.
 const USAGE_EN: &str = r#"Usage:
@@ -35,20 +39,24 @@ const USAGE_EN: &str = r#"Usage:
   blueless diagnose <source>
   blueless image    <source> <target.img> [--compacta | --solo-datos] [--caso "text"]
                                              (copy a failing disk first; resumable)
+                                             (a .E01 target is compressed)
   blueless hash     <file>                   (SHA-256)
   blueless verify   <target.img>             (is it still as copied?)
-  blueless scan     <source> [--rapido] [--tipos jpg,pdf]
+  blueless scan     <source> [--rapido] [--types jpg,pdf] [--session <session>] [--json]
   blueless recover  <source> <folder> [--rapido]
-  blueless show     <session> [text]         (what a `scan --sesion <session>` found)
-  blueless restore  <session> <folder> [text]   (recovers it without searching again)
+  blueless show     <session> [text] [--state probable,doubtful] [--json]
+  blueless restore  <session> <folder> [text] [--state ...]  (recovers without searching again)
   blueless versiones E: <folder>             (Windows: from snapshots; administrator)
+  blueless catalogo <source>                 (NTFS: what was deleted and when, from its journal)
+  blueless reparar  <broken.mp4> <good.mp4> <new.mp4>  (cut video; the good one, same camera)
   blueless check    <file>                   (is it intact or mixed?)
-The source is an image (.img/.dd), a drive or a disk: on Windows \\.\E: or
+The source is an image (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
 Several disks of a Linux RAID or LVM: conjunto:a.img,b.img,c.img
 LUKS encryption: luks:<source> (asks for the passphrase)
 --compacta: zero areas take no space. --solo-datos: data in use only.
---caso: case details for the audit log. --rapido: file table only."#;
+--caso: case details for the audit log. --rapido: file table only (without it,
+formatted volumes are searched too). image takes --reintentos <n> and --lenta <seconds>."#;
 
 macro_rules! say {
     ($($t:tt)*) => {{ let _ = writeln!(io::stdout(), $($t)*); }};
@@ -65,31 +73,46 @@ fn main() -> ExitCode {
     } else {
         CopyMode::Full
     };
-    args.retain(|a| a != "--rapido" && a != "--solo-datos" && a != "--compacta");
-    // `--caso` lleva detrás su texto: se sacan los dos antes de mirar lo demás.
-    let mut case = String::new();
-    if let Some(i) = args.iter().position(|a| a == "--caso")
-        && i + 1 < args.len()
-    {
-        case = args.remove(i + 1).to_string_lossy().into_owned();
-        args.remove(i);
-    }
-    let mut types = String::new();
-    if let Some(i) = args.iter().position(|a| a == "--tipos")
-        && i + 1 < args.len()
-    {
-        types = args.remove(i + 1).to_string_lossy().to_ascii_lowercase();
-        args.remove(i);
-    }
+    let json = args.iter().any(|a| a == "--json");
+    // `--formatted` y `--deep` se aceptan: es lo que ya se hace sin `--rapido`.
+    args.retain(|a| {
+        ![
+            "--rapido",
+            "--solo-datos",
+            "--compacta",
+            "--json",
+            "--formatted",
+            "--deep",
+        ]
+        .iter()
+        .any(|flag| a == flag)
+    });
+    // Las opciones con valor se sacan con él antes de mirar lo demás.
+    let mut option = |names: &[&str]| {
+        let at = args.iter().position(|a| names.iter().any(|n| a == n))?;
+        (at + 1 < args.len()).then(|| {
+            let value = args.remove(at + 1);
+            args.remove(at);
+            value
+        })
+    };
+    let text =
+        |value: Option<OsString>| value.map_or(String::new(), |v| v.to_string_lossy().into_owned());
+    let case = text(option(&["--caso"]));
+    let types = text(option(&["--tipos", "--types"])).to_ascii_lowercase();
+    let states = text(option(&["--state"])).to_ascii_lowercase();
+    let session_file = option(&["--sesion", "--session"]);
+    let number = |value: Option<OsString>, default| {
+        value.map_or(Some(default), |v| v.to_str()?.parse::<u64>().ok())
+    };
+    let retries = number(option(&["--reintentos"]), 0);
+    let slow = number(option(&["--lenta"]), 5);
+    let (Some(retries), Some(slow)) = (retries, slow) else {
+        eprintln!("{}", tr!(USAGE, USAGE_EN));
+        return ExitCode::from(2);
+    };
+    image::set_rescue(retries, slow);
     let types: Vec<&str> = types.split(',').filter(|t| !t.is_empty()).collect();
-    // `--sesion <archivo>`: dónde dejar lo que encuentre `scan`.
-    let mut session_file = None;
-    if let Some(i) = args.iter().position(|a| a == "--sesion")
-        && i + 1 < args.len()
-    {
-        session_file = Some(args.remove(i + 1));
-        args.remove(i);
-    }
     // Por la entrada estándar y no como argumento: que no quede en la lista de procesos.
     if args
         .iter()
@@ -113,17 +136,17 @@ fn main() -> ExitCode {
         [Some("diagnose"), _] => show_layout(path(1)),
         [Some("scan"), _] => {
             let mut items = Vec::new();
-            run(path(1), None, !quick, &types, &mut items).and_then(|failed| {
+            run(path(1), None, !quick, &types, json, &mut items).and_then(|failed| {
                 if let Some(file) = &session_file {
                     session::save_session(Path::new(file), path(1), &items)?;
                 }
                 Ok(failed)
             })
         }
-        [Some("show"), _] => show_session(path(1), ""),
-        [Some("show"), _, Some(text)] => show_session(path(1), text),
-        [Some("restore"), _, _] => restore(path(1), path(2), ""),
-        [Some("restore"), _, _, Some(text)] => restore(path(1), path(2), text),
+        [Some("show"), _] => show_session(path(1), "", &states, json),
+        [Some("show"), _, Some(text)] => show_session(path(1), text, &states, json),
+        [Some("restore"), _, _] => restore(path(1), path(2), "", &states),
+        [Some("restore"), _, _, Some(text)] => restore(path(1), path(2), text, &states),
         [Some("versiones"), Some(drive), _] => {
             shadow::recover(drive, path(2), &mut |line| say!("{line}")).map(|(copied, failed)| {
                 say!("{}", trf!("{copied} archivos", "{copied} files"));
@@ -131,6 +154,17 @@ fn main() -> ExitCode {
             })
         }
         [Some("check"), _] => check_file(path(1)),
+        [Some("catalogo"), _] => show_catalog(path(1)),
+        [Some("reparar"), _, _, _] => mp4fix::repair(path(1), path(2), path(3)).map(|frames| {
+            say!(
+                "{}",
+                trf!(
+                    "Vídeo reconstruido: {frames} fotogramas, sin audio.",
+                    "Video rebuilt: {frames} frames, no audio."
+                )
+            );
+            0
+        }),
         [Some("hash"), _] => session::sha256(path(1)).map(|h| {
             say!("{h}");
             0
@@ -154,7 +188,7 @@ fn main() -> ExitCode {
             if *command == "image" {
                 make_image(source, dest, mode, &case)
             } else {
-                run(source, Some(dest), !quick, &types, &mut Vec::new())
+                run(source, Some(dest), !quick, &types, false, &mut Vec::new())
             }
         }
         _ => {
@@ -226,6 +260,42 @@ fn check_file(path: &Path) -> io::Result<usize> {
     Ok(usize::from(matches!(verdict, Verdict::Broken(_))))
 }
 
+/// Fecha UTC a partir de segundos desde 1970.
+fn date(seconds: u64) -> String {
+    let (day, rest) = (seconds / 86_400, seconds % 86_400);
+    // Calendario gregoriano con el año empezando en marzo.
+    let z = day + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    format!(
+        "{year:04}-{month:02}-{d:02} {:02}:{:02}",
+        rest / 3600,
+        rest / 60 % 60
+    )
+}
+
+fn show_catalog(source: &Path) -> io::Result<usize> {
+    let found = usn::catalog(source, &mut |done, total| {
+        eprint!("\r{}%   ", done * 100 / total.max(1));
+    })?;
+    eprintln!();
+    for gone in &found {
+        say!("{}  {}", date(gone.when), printable(&gone.path));
+    }
+    let count = found.len();
+    say!(
+        "{}",
+        trf!("{count} borrados anotados", "{count} recorded deletions")
+    );
+    Ok(0)
+}
+
 fn show_layout(path: &Path) -> io::Result<usize> {
     let l = diagnose(&mut ImageFile::open(path)?)?;
     say!(
@@ -277,24 +347,39 @@ fn ask_passphrase() {
     }
 }
 
-/// El origen de la sesión y lo que en ella contiene `text` en su ruta.
-fn session_items(file: &Path, text: &str) -> io::Result<(std::path::PathBuf, Vec<Item>)> {
+/// El origen de la sesión y lo que en ella contiene `text` en su ruta y está en
+/// alguno de los `states` (vacío: todos).
+fn session_items(
+    file: &Path,
+    text: &str,
+    states: &str,
+) -> io::Result<(std::path::PathBuf, Vec<Item>)> {
     let (source, mut items) = session::load_session(file)?;
     let text = text.to_lowercase();
-    items.retain(|i| i.path.to_lowercase().contains(&text));
+    items.retain(|i| {
+        let wanted = states.is_empty()
+            || states
+                .split(',')
+                .any(|s| s == i.state || s == lang::state_english(i.state));
+        wanted && i.path.to_lowercase().contains(&text)
+    });
     Ok((source, items))
 }
 
-fn show_session(file: &Path, text: &str) -> io::Result<usize> {
-    let (_, items) = session_items(file, text)?;
+fn show_session(file: &Path, text: &str, states: &str, json: bool) -> io::Result<usize> {
+    let (_, items) = session_items(file, text, states)?;
+    if json {
+        say!("{}", session::to_json(&items));
+        return Ok(0);
+    }
     items.iter().for_each(line);
     let count = items.len();
     say!("{}", trf!("{count} archivos", "{count} files"));
     Ok(0)
 }
 
-fn restore(file: &Path, dest: &Path, text: &str) -> io::Result<usize> {
-    let (source, items) = session_items(file, text)?;
+fn restore(file: &Path, dest: &Path, text: &str, states: &str) -> io::Result<usize> {
+    let (source, items) = session_items(file, text, states)?;
     if source.to_string_lossy().starts_with("luks:") {
         ask_passphrase();
     }
@@ -310,6 +395,7 @@ fn run(
     dest: Option<&Path>,
     carve: bool,
     only: &[&str],
+    json: bool,
     items: &mut Vec<Item>,
 ) -> io::Result<usize> {
     let mut shown = false;
@@ -330,7 +416,9 @@ fn run(
             }
             Event::Warning(text) => eprintln!("{}: {text}", tr!("AVISO", "WARNING")),
             Event::File(f) => {
-                line(&f);
+                if !json {
+                    line(&f);
+                }
                 items.push(f);
             }
         }
@@ -338,8 +426,12 @@ fn run(
     if shown {
         eprintln!();
     }
-    let count = items.len();
-    say!("{}", trf!("{count} archivos", "{count} files"));
+    if json {
+        say!("{}", session::to_json(items));
+    } else {
+        let count = items.len();
+        say!("{}", trf!("{count} archivos", "{count} files"));
+    }
     Ok(failed)
 }
 

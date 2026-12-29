@@ -1,5 +1,6 @@
 //! Una sesión de recuperación completa, la misma para la consola y la ventana.
 
+use crate::container;
 use crate::{lost_volumes, tr, trf};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -959,6 +960,8 @@ impl Run<'_> {
             )?;
         }
         drop(file);
+        let (mut json, _) = create_new(&dest.join("blueless-reporte.json"))?;
+        json.write_all(to_json(&self.rows).as_bytes())?;
         let (mut page, _) = create_new(&dest.join("blueless-reporte.html"))?;
         page.write_all(html_report(source, &self.rows, self.failed).as_bytes())?;
         // FO-05: también las recuperaciones quedan en un registro encadenado.
@@ -976,6 +979,23 @@ impl Run<'_> {
         )?;
         Ok(())
     }
+}
+
+/// Los hallazgos en JSON, sin lo que solo sirve para volver a leerlos.
+pub fn to_json(items: &[Item]) -> String {
+    let rows: Vec<_> = items
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "path": i.path,
+                "bytes": i.size,
+                "state": crate::lang::state_english(i.state),
+                "note": i.note,
+                "sha256": i.sha256,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
 }
 
 /// FO-09: informe legible. Los nombres vienen del disco: se escapan.
@@ -1197,6 +1217,13 @@ pub fn make_image(
             "unsafe target: it is inside what is being copied"
         )));
     }
+    // Por la extensión del destino: comprimida, con todos los sectores y sin reanudar.
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("e01"))
+    {
+        return make_e01(source, dest, case, progress);
+    }
     let mut src = ImageFile::open(source)?;
     let total = src.len();
     let used_only = mode == CopyMode::UsedOnly;
@@ -1333,6 +1360,58 @@ pub fn make_image(
 }
 
 /// FO-02: la imagen sigue igual que al copiarla y el registro no se alteró.
+fn make_e01(
+    source: &Path,
+    dest: &Path,
+    case: &str,
+    progress: &mut dyn FnMut(&str, u64, u64),
+) -> io::Result<Copied> {
+    let mut src = ImageFile::open(source)?;
+    let total = src.len();
+    let mut out = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let log = beside(dest, ".audit.log");
+    audit::append(
+        &log,
+        &format!(
+            "Inicio: Blueless {}, origen {}, {total} bytes, E01, caso: {case}",
+            env!("CARGO_PKG_VERSION"),
+            source.display(),
+        ),
+    )?;
+    let lost = container::write_e01(&mut src, &mut out, &mut |done| {
+        progress(tr!("Comprimiendo", "Compressing"), done, total);
+    });
+    let lost = match lost {
+        Ok(lost) => lost,
+        Err(e) => {
+            audit::append(&log, &format!("No terminada: {e}"))?;
+            return Err(e);
+        }
+    };
+    out.sync_all()?;
+    // Lo ilegible quedó a ceros: el mapa impide que pase por ceros reales.
+    let ranges: Vec<image::Range> = lost.iter().map(|&(at, n)| (at, n, b'-')).collect();
+    let map = beside(dest, ".map");
+    fs::write(&map, image::mapfile(total.next_multiple_of(512), &ranges))?;
+    let hash = sha256(dest)?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let sidecar = beside(dest, ".sha256");
+    fs::write(&sidecar, format!("{hash}  {name}\n"))?;
+    for path in [dest, &map, &sidecar, &log] {
+        linux::give_back(path);
+    }
+    let lost = lost.iter().map(|r| r.1).sum();
+    let audit = audit::append(
+        &log,
+        &format!("Terminada: {lost} bytes ilegibles, SHA-256 {hash}"),
+    )?;
+    Ok(Copied {
+        lost,
+        sha256: hash,
+        audit,
+    })
+}
+
 pub fn verify_image(image: &Path) -> io::Result<String> {
     let recorded = fs::read_to_string(beside(image, ".sha256"))?;
     let hash = sha256(image)?;
@@ -1754,6 +1833,7 @@ mod tests {
         assert_eq!((failed, names), (0, vec![("_.ZIP".into(), "comprobado")]));
         assert_eq!(fs::read(out.join("_.ZIP")).unwrap(), doc);
         assert!(out.join("blueless-reporte.csv").exists());
+        assert!(out.join("blueless-reporte.json").exists());
 
         // La sesión guardada recupera lo mismo, con su fecha, sin escanear otra vez.
         let mut items = Vec::new();

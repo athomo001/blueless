@@ -59,9 +59,15 @@ fn windows_locale() -> Option<String> {
 
 /// El estado de un hallazgo tal como se enseña; por dentro siempre va en español.
 pub fn state_label(state: &str) -> &str {
-    if !english() {
-        return state;
+    if english() {
+        state_english(state)
+    } else {
+        state
     }
+}
+
+/// El nombre en inglés, que la consola acepta en `--state` con cualquier idioma.
+pub fn state_english(state: &str) -> &str {
     match state {
         "comprobado" => "verified",
         "probable" => "probable",

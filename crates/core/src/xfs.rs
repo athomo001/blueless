@@ -1,6 +1,8 @@
 //! Borrados en XFS (14). Al borrar, el inodo queda con modo, tamaño y cuenta de tramos a
 //! cero, pero los tramos suelen seguir escritos; en las carpetas sigue el nombre, con los
 //! 4 primeros bytes de su número de inodo pisados. Se recorre el volumen una vez.
+//! Si un bloque entero de inodos queda libre, XFS no lo reescribe: esos inodos parecen
+//! vivos, y solo el índice de inodos (inobt) dice que ya no lo están.
 // shortcut: inodos cuyos tramos pasaron a un árbol (archivos muy fragmentados) y
 // carpetas en línea ya reescritas no dan nada; la búsqueda por contenido sigue aparte.
 
@@ -34,6 +36,7 @@ struct Volume {
     inode: usize,
     root: u64,
     dir_block: u64,
+    sector: u64,
     ftype: bool,
 }
 
@@ -48,6 +51,7 @@ fn superblock(b: &[u8; 512]) -> Option<Volume> {
         per_block_bits: b[123],
         group_bits: b[124],
         dir_block: u64::from(be32(b, 4)) << b[192].min(4),
+        sector: be16(b, 102).into(),
         ftype: if v5 {
             be32(b, 216) & 1 != 0
         } else {
@@ -104,6 +108,49 @@ impl Volume {
     }
 }
 
+/// Primer inodo (relativo al grupo) de cada bloque de 64 que el grupo tiene asignado.
+/// `None` si el índice no se puede leer entero.
+fn chunks(src: &mut dyn BlockSource, v: &Volume, start: u64, group: u64) -> Option<Vec<u32>> {
+    let base = group.checked_mul(v.per_group)?.checked_mul(v.block)?;
+    let mut agi = [0; 512];
+    let at = start.checked_add(base)?.checked_add(2 * v.sector)?;
+    src.read_at(at, &mut agi).ok()?;
+    if !agi.starts_with(b"XAGI") {
+        return None;
+    }
+    let mut todo = vec![(u64::from(be32(&agi, 20)), be32(&agi, 24))];
+    let mut out = Vec::new();
+    let mut block = vec![0; v.block as usize];
+    let mut left = 1 << 16; // un árbol corrupto no puede dar vueltas sin fin
+    while let Some((at, levels)) = todo.pop() {
+        left -= 1;
+        if left == 0 || at >= v.per_group || levels == 0 || levels > 8 {
+            return None;
+        }
+        let from = start.checked_add(base)?.checked_add(at * v.block)?;
+        src.read_at(from, &mut block).ok()?;
+        let header = match block.get(..4)? {
+            b"IAB3" => 56,
+            b"IABT" => 16,
+            _ => return None,
+        };
+        let records = usize::from(be16(&block, 6));
+        if be16(&block, 4) == 0 {
+            for i in 0..records.min((block.len() - header) / 16) {
+                out.push(be32(&block, header + 16 * i));
+            }
+        } else {
+            let room = (block.len() - header) / 8;
+            for i in 0..records.min(room) {
+                let child = be32(&block, header + 4 * room + 4 * i);
+                todo.push((child.into(), levels - 1));
+            }
+        }
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
 #[derive(Clone)]
 struct Name {
     parent: Option<u32>,
@@ -147,6 +194,39 @@ fn short_folder(v: &Volume, fork: &[u8], me: u32, names: &mut Names) {
     }
 }
 
+/// Carpeta en línea borrada: las entradas siguen escritas aunque la cuenta diga otra
+/// cosa. Se reconocen por su forma; lo vigente manda sobre lo hallado así.
+fn loose_entries(v: &Volume, fork: &[u8], me: u32, names: &mut Names) {
+    // Sin el byte de tipo no hay con qué distinguir una entrada de la basura.
+    if !v.ftype {
+        return;
+    }
+    for at in 0..fork.len() {
+        let len = usize::from(fork[at]);
+        let offset = u64::from(be16(fork, at + 1));
+        if len == 0 || offset < 0x30 || offset % 8 != 0 || offset >= v.dir_block {
+            continue;
+        }
+        let end = at + 3 + len;
+        let (Some(raw), Some(&kind), Some(_)) =
+            (fork.get(at + 3..end), fork.get(end), fork.get(end + 4))
+        else {
+            continue;
+        };
+        let child = be32(fork, end + 1);
+        if !matches!(kind, 1 | 2 | 7) || child == 0 || raw.iter().any(|&c| c < 0x20) {
+            continue;
+        }
+        if std::str::from_utf8(raw).is_err() {
+            continue;
+        }
+        if let Some(name) = text(raw) {
+            let parent = Some(me);
+            names.gone.entry(child).or_insert(Name { parent, name });
+        }
+    }
+}
+
 /// Bloque de datos de una carpeta: entradas vigentes y las que se liberaron.
 fn folder_block(v: &Volume, b: &[u8], names: &mut Names) {
     let (header, mut owner) = match b.get(..4) {
@@ -183,6 +263,8 @@ fn folder_block(v: &Volume, b: &[u8], names: &mut Names) {
 
 struct Deleted {
     number: u64,
+    /// Solo lo conservan los inodos de un bloque liberado entero.
+    size: Option<u64>,
     runs: Vec<(Option<u64>, u64)>,
     times: Times,
 }
@@ -259,6 +341,7 @@ pub fn scan(
     let mut deleted = Vec::new();
     let mut allocated = Vec::new();
     let mut unreadable = 0;
+    let mut groups: HashMap<u64, Option<Vec<u32>>> = HashMap::new();
     let mut buf = vec![0; (CHUNK + v.dir_block) as usize];
     let mut pos = 0;
     while pos < end && !crate::halted() {
@@ -293,9 +376,38 @@ pub fn scan(
             };
             let (mode, format) = (be16(raw, 2), raw[5]);
             let fork = &raw[core(raw).min(raw.len())..];
+            // ¿Escrito como vivo en un bloque de inodos que ya no está asignado?
+            let bits = v.group_bits + v.per_block_bits;
+            let (group, inside) = (number >> bits, (number & ((1 << bits) - 1)) as u32);
+            let freed = mode != 0
+                && group < v.blocks.div_ceil(v.per_group)
+                && groups
+                    .entry(group)
+                    .or_insert_with(|| chunks(src, &v, start, group))
+                    .as_ref()
+                    .is_some_and(|list| {
+                        let after = list.partition_point(|&first| first <= inside);
+                        after == 0 || inside - list[after - 1] >= 64
+                    });
+            // Una carpeta borrada conserva sus entradas, con modo cero o sin él.
+            if mode == 0 || mode >> 12 == 4 {
+                loose_entries(&v, fork, number as u32, &mut names);
+            }
             match (mode >> 12, format) {
                 // Carpeta en línea.
                 (4, 1) => short_folder(&v, fork, number as u32, &mut names),
+                (8, 2) if freed => {
+                    let count = (be32(raw, 76) as usize).min(fork.len() / 16);
+                    let runs = v.extents(&fork[..count * 16]);
+                    if !runs.is_empty() {
+                        deleted.push(Deleted {
+                            number,
+                            size: Some(be64(raw, 56)),
+                            runs,
+                            times: modified(raw),
+                        });
+                    }
+                }
                 // Archivo vivo con sus tramos a la vista.
                 (8, 2) => {
                     let count = (be32(raw, 76) as usize).min(fork.len() / 16);
@@ -310,6 +422,7 @@ pub fn scan(
                     if !runs.is_empty() {
                         deleted.push(Deleted {
                             number,
+                            size: None,
                             runs,
                             times: modified(raw),
                         });
@@ -338,7 +451,8 @@ pub fn scan(
             }
         }
         let blocks = d.runs.iter().fold(0u64, |sum, r| sum.saturating_add(r.1));
-        let bytes = blocks.saturating_mul(v.block);
+        let whole = blocks.saturating_mul(v.block);
+        let bytes = d.size.filter(|&s| s > 0 && s <= whole).unwrap_or(whole);
         let used = d.runs.iter().any(|&(block, n)| {
             block.is_some_and(|b| taken(start + b * v.block, n.saturating_mul(v.block)))
         });
@@ -427,5 +541,25 @@ mod tests {
         let mut out = Vec::new();
         crate::ntfs::extract(&mut src, f, &mut out).unwrap();
         assert!(out.starts_with(b"contenido") && out.len() == 4096);
+
+        // Otro inodo que parece vivo, en un bloque que el índice ya no tiene asignado.
+        let mut img = src.0;
+        put(&mut img, 102, &512u16.to_be_bytes());
+        put(&mut img, 1024, b"XAGI");
+        put(&mut img, 1024 + 20, &5u32.to_be_bytes());
+        put(&mut img, 1024 + 24, &1u32.to_be_bytes());
+        put(&mut img, 5 * 4096, b"IAB3");
+        put(&mut img, 5 * 4096 + 6, &1u16.to_be_bytes());
+        let inode = 9 * 4096;
+        put(&mut img, inode, b"IN");
+        put(&mut img, inode + 2, &0o100_644u16.to_be_bytes());
+        put(&mut img, inode + 4, &[3, 2]);
+        put(&mut img, inode + 56, &9u64.to_be_bytes());
+        put(&mut img, inode + 76, &1u32.to_be_bytes());
+        put(&mut img, inode + 152, &72u64.to_be_bytes());
+        put(&mut img, inode + 176, &(10u128 << 21 | 1).to_be_bytes());
+        let mut src = Mem(img);
+        let scan = super::scan(&mut src, 0, size, &mut |_, _| {}).unwrap();
+        assert!(scan.found.iter().any(|f| f.size == 9));
     }
 }

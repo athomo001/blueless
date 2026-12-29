@@ -4,6 +4,7 @@ use crate::tr;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::{BlockSource, halted, salvage};
@@ -16,8 +17,15 @@ pub type Range = (u64, u64, u8);
 /// Recibe la fase, por dónde va y lo que falta, para guardar el mapa.
 pub type Save<'a> = dyn FnMut(&str, u64, &[Range]) -> io::Result<()> + 'a;
 
-/// Lectura tan lenta que conviene saltar adelante y volver después.
-const SLOW: Duration = Duration::from_secs(5);
+/// Veces que se vuelve sobre lo ilegible (IM-02) y segundos a partir de los cuales una
+/// lectura es tan lenta que conviene saltar adelante (IM-04).
+static RETRIES: AtomicU64 = AtomicU64::new(0);
+static SLOW: AtomicU64 = AtomicU64::new(5);
+
+pub fn set_rescue(retries: u64, slow_seconds: u64) {
+    RETRIES.store(retries, Relaxed);
+    SLOW.store(slow_seconds, Relaxed);
+}
 
 /// Los bloques a ceros no se escriben: el destino ya lo está y, si es disperso,
 /// no ocupan sitio. `zeroed` es falso cuando se escribe en un disco con restos.
@@ -72,7 +80,9 @@ pub fn copy<W: Write + Seek>(
         let data = &mut buf[..n as usize];
         let started = Instant::now();
         let read = src.read_at(pos, data);
-        let trouble = read.is_err() || started.elapsed() > SLOW;
+        // shortcut: una lectura colgada no se cancela, solo decide saltar tras volver.
+        let slow = Duration::from_secs(SLOW.load(Relaxed));
+        let trouble = read.is_err() || started.elapsed() > slow;
         match read {
             Ok(()) => put(out, pos, data, zeroed)?,
             Err(_) => pending.push((pos, n, b'*')),
@@ -151,6 +161,34 @@ pub fn copy<W: Write + Seek>(
             &rest,
         )?;
     }
+    // Pasada 4, si se pide: insistir en lo ilegible.
+    for _ in 0..RETRIES.load(Relaxed) {
+        let mut still: Vec<Range> = Vec::new();
+        for (i, &(at, n, _)) in bad.iter().enumerate() {
+            if halted() {
+                let rest = [&still[..], &bad[i..]].concat();
+                save(tr!("Detenido", "Stopped"), at, &rest)?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Los tramos contiguos se unen: se releen por partes del tamaño del búfer.
+            let mut from = at;
+            while from < at + n {
+                let chunk = &mut buf[..CHUNK.min(at + n - from) as usize];
+                let mut lost = Vec::new();
+                salvage(src, from, chunk, &mut lost);
+                put(out, from, chunk, zeroed)?;
+                from += chunk.len() as u64;
+                still.extend(lost.into_iter().map(|(a, n)| (a, n, b'-')));
+            }
+        }
+        out.flush()?;
+        bad = still;
+        save(
+            tr!("Reintentando lo ilegible", "Retrying unreadable areas"),
+            total,
+            &bad,
+        )?;
+    }
     out.flush()?;
     save(tr!("Terminado", "Finished"), total, &bad)?;
     Ok(bad)
@@ -221,6 +259,38 @@ mod tests {
         src.1 = u64::MAX - 512;
         let mut out = io::Cursor::new(out);
         let bad = copy(&mut src, &mut out, &again, false, &mut |_, _, _| Ok(())).unwrap();
+        assert!(bad.is_empty());
+        assert!(out.into_inner().iter().all(|&b| b == 9));
+    }
+
+    #[test]
+    fn retrying_gets_back_a_sector_that_answers_late() {
+        struct Flaky(u32);
+        impl BlockSource for Flaky {
+            fn len(&self) -> u64 {
+                4096
+            }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let bad = offset <= 1024 && 1024 < offset + buf.len() as u64;
+                if bad && (buf.len() > 512 || self.0 < 2) {
+                    self.0 += u32::from(buf.len() == 512);
+                    return Err(io::Error::other("sector ilegible"));
+                }
+                buf.fill(9);
+                Ok(())
+            }
+        }
+        set_rescue(1, 5);
+        let mut out = io::Cursor::new(Vec::new());
+        let bad = copy(
+            &mut Flaky(0),
+            &mut out,
+            &[(0, 4096)],
+            false,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        set_rescue(0, 5);
         assert!(bad.is_empty());
         assert!(out.into_inner().iter().all(|&b| b == 9));
     }

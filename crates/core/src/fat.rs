@@ -337,9 +337,15 @@ fn fat_entries(dir: &[u8]) -> Vec<Entry> {
                 base[0] = b'_';
             }
             let ascii = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
-            match ascii(&e[8..11]) {
-                x if x.is_empty() => ascii(&base),
-                x => format!("{}.{x}", ascii(&base)),
+            // Windows no crea nombre largo si todo va en minúsculas: lo anota en el byte 12.
+            let cased = |text: String, bit: u8| match e[12] & bit {
+                0 => text,
+                _ => text.to_ascii_lowercase(),
+            };
+            let stem = cased(ascii(&base), 0x08);
+            match cased(ascii(&e[8..11]), 0x10) {
+                x if x.is_empty() => stem,
+                x => format!("{stem}.{x}"),
             }
         };
         let size = u64::from(u32le(e, 28));
@@ -933,6 +939,14 @@ pub(crate) mod tests {
             img[e + 28..e + 32].copy_from_slice(&size.to_le_bytes());
         }
         Mem(img)
+    }
+
+    #[test]
+    fn a_short_name_keeps_the_lowercase_windows_noted() {
+        let mut entry = [0; 32];
+        entry[..11].copy_from_slice(b"IMAGEN1 PNG");
+        entry[12] = 0x18;
+        assert_eq!(fat_entries(&entry)[0].name, "imagen1.png");
     }
 
     #[test]

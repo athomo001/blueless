@@ -40,10 +40,11 @@ fn entry(b: &[u8]) -> Option<Entry> {
         return None;
     }
     let key = b.get(key..key + key_len)?;
-    // 1 es un archivo (nodo incrustado); 2, una carpeta (72 bytes).
+    // 1 es un archivo (nodo incrustado); 2, una carpeta.
     let folder = match (le(key, 0, 2), le(key, 2, 2)) {
         (0x30, 1) if value_len >= 128 => false,
-        (0x30, 2) if value_len == 72 => true,
+        // La fuente dice 72; el de Windows Server no lo es.
+        (0x30, 2) if value_len >= 72 => true,
         _ => return None,
     };
     let units: Vec<u16> = (4..key_len)

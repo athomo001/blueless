@@ -11,6 +11,25 @@ from formato_windows import BLUELESS, RAIZ, diskpart, powershell
 LETRA = "V"
 
 
+def registro_de_carpeta():
+    """Diagnóstico: cómo es de verdad el registro de la carpeta «Fotos» en este ReFS."""
+    clave = b"\x30\x00\x02\x00" + "Fotos".encode("utf-16-le")
+    vistos = 0
+    with open(rf"\\.\{LETRA}:", "rb", buffering=0) as volumen:
+        while vistos < 6:
+            try:
+                trozo = volumen.read(1 << 20)
+            except OSError:  # al final de un volumen crudo, leer falla
+                break
+            if not trozo:
+                break
+            en = trozo.find(clave)
+            while en >= 0 and vistos < 6:
+                print(f"antes: {trozo[max(en - 16, 0):en].hex()} clave y después: {trozo[en:en + 112].hex()}")
+                vistos += 1
+                en = trozo.find(clave, en + 1)
+
+
 def main():
     if not os.environ.get("GITHUB_ACTIONS"):
         sys.exit("Esta prueba corre en la integración continua (Windows).")
@@ -36,6 +55,8 @@ def main():
             print(r.stdout, r.stderr[-2000:])
             assert r.returncode == 0, r.returncode
             faltan = [n for n in quedan + ["Fotos/"] if n not in r.stdout]
+            if "Fotos/" in faltan:
+                registro_de_carpeta()
             assert not faltan, f"faltan en el catálogo: {faltan}"
             print(f"borrados que aún aparecen: {sum(n in r.stdout for n in borrados)}/{len(borrados)}")
         finally:

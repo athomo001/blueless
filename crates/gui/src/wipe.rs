@@ -245,8 +245,8 @@ impl Wipe {
                     }
                     None => ui.label(
                         RichText::new(tr!(
-                            "Antes de borrar nada verás el disco y tendrás que confirmar",
-                            "Before erasing anything you will see the disk and have to confirm"
+                            "Antes de tocar nada verás qué se va a hacer y tendrás que confirmar",
+                            "Before anything changes you will see what will be done and have to confirm"
                         ))
                         .color(SOFT),
                     ),

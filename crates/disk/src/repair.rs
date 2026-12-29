@@ -61,8 +61,8 @@ fn confirm(word: &str) -> io::Result<()> {
     print!(
         "{}",
         trf!(
-            "Para confirmar escribe {word}: ",
-            "To confirm, type {word}: "
+            "Para confirmar escribe «{word}»: ",
+            "To confirm, type «{word}»: "
         )
     );
     io::stdout().flush()?;

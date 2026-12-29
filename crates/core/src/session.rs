@@ -1468,6 +1468,60 @@ pub fn recover(
     Ok(run.failed)
 }
 
+/// Fecha UTC a partir de segundos desde 1970.
+fn date(seconds: u64) -> String {
+    let (day, rest) = (seconds / 86_400, seconds % 86_400);
+    // Calendario gregoriano con el año empezando en marzo.
+    let z = day + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    format!(
+        "{year:04}-{month:02}-{d:02} {:02}:{:02}",
+        rest / 3600,
+        rest / 60 % 60
+    )
+}
+
+/// Lo que existió en el origen, línea a línea, y el resumen (RF-21).
+pub fn catalog(
+    source: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> io::Result<(Vec<String>, String)> {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let layout = diagnose(&mut ImageFile::open(source)?)?;
+    if layout.volumes.iter().any(|v| v.fs == FsKind::Refs) {
+        let lines: Vec<String> = crate::refs::names(source, progress)?
+            .iter()
+            .map(|e| format!("{}{}", clean(&e.name), if e.folder { "/" } else { "" }))
+            .collect();
+        let count = lines.len();
+        let summary = trf!(
+            "{count} nombres, de ahora y de antes; sin ruta ni fecha",
+            "{count} names, current and old; without path or date"
+        );
+        return Ok((lines, summary));
+    }
+    let lines: Vec<String> = crate::usn::catalog(source, progress)?
+        .iter()
+        .map(|g| format!("{}  {}", date(g.when), clean(&g.path)))
+        .collect();
+    let count = lines.len();
+    Ok((
+        lines,
+        trf!("{count} borrados anotados", "{count} recorded deletions"),
+    ))
+}
+
 /// Hasta `cap` bytes del contenido, para mirarlo antes de recuperarlo.
 pub fn preview(img: &mut ImageFile, item: &Item, cap: usize) -> io::Result<Vec<u8>> {
     /// Deja de escribir al llenarse.

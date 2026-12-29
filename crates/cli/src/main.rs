@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{FsKind, ImageFile, diagnose, drive, image, luks, mp4fix, refs, shadow, usn};
+use blueless_core::{ImageFile, diagnose, drive, image, luks, mp4fix, shadow};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
@@ -266,56 +266,15 @@ fn check_file(path: &Path) -> io::Result<usize> {
     Ok(usize::from(matches!(verdict, Verdict::Broken(_))))
 }
 
-/// Fecha UTC a partir de segundos desde 1970.
-fn date(seconds: u64) -> String {
-    let (day, rest) = (seconds / 86_400, seconds % 86_400);
-    // Calendario gregoriano con el año empezando en marzo.
-    let z = day + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    format!(
-        "{year:04}-{month:02}-{d:02} {:02}:{:02}",
-        rest / 3600,
-        rest / 60 % 60
-    )
-}
-
 fn show_catalog(source: &Path) -> io::Result<usize> {
-    let mut progress = |done: u64, total: u64| eprint!("\r{}%   ", done * 100 / total.max(1));
-    let layout = diagnose(&mut ImageFile::open(source)?)?;
-    if layout.volumes.iter().any(|v| v.fs == FsKind::Refs) {
-        let found = refs::names(source, &mut progress)?;
-        eprintln!();
-        for entry in &found {
-            let mark = if entry.folder { "/" } else { "" };
-            say!("{}{mark}", printable(&entry.name));
-        }
-        let count = found.len();
-        say!(
-            "{}",
-            trf!(
-                "{count} nombres, de ahora y de antes; sin ruta ni fecha",
-                "{count} names, current and old; without path or date"
-            )
-        );
-        return Ok(0);
-    }
-    let found = usn::catalog(source, &mut progress)?;
+    let (lines, summary) = session::catalog(source, &mut |done, total| {
+        eprint!("\r{}%   ", done * 100 / total.max(1));
+    })?;
     eprintln!();
-    for gone in &found {
-        say!("{}  {}", date(gone.when), printable(&gone.path));
+    for line in &lines {
+        say!("{line}");
     }
-    let count = found.len();
-    say!(
-        "{}",
-        trf!("{count} borrados anotados", "{count} recorded deletions")
-    );
+    say!("{summary}");
     Ok(0)
 }
 
@@ -435,7 +394,7 @@ fn serve(file: &Path, port: u16, states: &str) -> io::Result<usize> {
             "Read-only drive. To connect it: {how}. Ctrl+C closes it."
         )
     );
-    drive.serve(&listener, &source)?;
+    drive.serve(&listener, &source, &Default::default())?;
     Ok(0)
 }
 

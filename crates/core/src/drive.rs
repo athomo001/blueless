@@ -8,6 +8,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::ImageFile;
@@ -148,10 +149,18 @@ impl Drive {
         format!("/{}/", self.token)
     }
 
-    /// Atiende hasta que se cierre el programa.
-    pub fn serve(&mut self, listener: &TcpListener, source: &Path) -> io::Result<()> {
+    /// Atiende hasta que `stop` se active; para que lo note, hay que conectarse una vez.
+    pub fn serve(
+        &mut self,
+        listener: &TcpListener,
+        source: &Path,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
         let _hold = hold(source);
         for stream in listener.incoming() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             // Un cliente que corta no tumba la unidad.
             let _ = self.client(stream?);
         }

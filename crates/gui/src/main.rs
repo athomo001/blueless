@@ -8,12 +8,15 @@ mod theme;
 mod wipe;
 
 use blueless_core::{tr, trf};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use blueless_core::session::{self, CopyMode, Event, Options};
-use blueless_core::{lang, luks, shadow};
+use blueless_core::{drive, lang, luks, mp4fix, shadow};
 use eframe::egui::{self, Color32, RichText};
 use penguin::{HEIGHT, Mood, Penguin, WIDTH};
 use results::{Results, bytes};
@@ -145,6 +148,10 @@ struct App {
     /// Respuesta pendiente de una consulta lenta, y lo que contestó la última.
     asking: Option<Receiver<Vec<String>>>,
     answer: Vec<String>,
+    /// Orden de `blueless-disk` para el arranque («arranque» o «deshacer») y su diario.
+    repair: Option<(&'static str, PathBuf)>,
+    /// La unidad de solo lectura abierta: su dirección, y cómo cerrarla.
+    drive: Option<(String, SocketAddr, Arc<AtomicBool>)>,
 }
 
 fn clock(d: Duration) -> String {
@@ -200,6 +207,8 @@ impl App {
             sponsor: sponsor::Panel::default(),
             asking: None,
             answer: Vec::new(),
+            repair: None,
+            drive: None,
         }
     }
 
@@ -310,6 +319,113 @@ impl App {
         )
         .into();
         self.screen = Screen::Scan;
+    }
+
+    /// Sirve lo marcado (o todo) como unidad de solo lectura en este equipo.
+    fn open_drive(&mut self) {
+        let Some((source, _)) = self.source.clone() else {
+            return;
+        };
+        let mut items = self.results.selected();
+        if items.is_empty() {
+            items = self.results.items().to_vec();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, receive) = channel();
+        let stopped = stop.clone();
+        // La imagen abierta no puede cambiar de hilo: la unidad nace en el suyo.
+        std::thread::spawn(move || {
+            let open = || {
+                let drive = drive::Drive::new(&source, items)?;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let address = listener.local_addr()?;
+                Ok::<_, std::io::Error>((drive, listener, address))
+            };
+            match open() {
+                Ok((mut drive, listener, address)) => {
+                    let _ = send.send(Ok((format!("http://{address}{}", drive.path()), address)));
+                    let _ = drive.serve(&listener, &source, &stopped);
+                }
+                Err(e) => {
+                    let _ = send.send(Err(explain(e)));
+                }
+            }
+        });
+        match receive.recv() {
+            Ok(Ok((url, address))) => self.drive = Some((url, address, stop)),
+            Ok(Err(e)) => self.warnings.push(e),
+            Err(e) => self.warnings.push(e.to_string()),
+        }
+    }
+
+    fn close_drive(&mut self) {
+        if let Some((_, address, stop)) = self.drive.take() {
+            stop.store(true, Ordering::Relaxed);
+            // Despierta al hilo, que está esperando una conexión.
+            let _ = TcpStream::connect(address);
+        }
+    }
+
+    /// Escribe en un archivo de texto lo que existió en el origen.
+    fn list_gone(&mut self, ctx: &egui::Context, source: PathBuf) {
+        let Some(file) = rfd::FileDialog::new()
+            .set_file_name("existieron.txt")
+            .add_filter(tr!("Texto", "Text"), &["txt"])
+            .save_file()
+        else {
+            return;
+        };
+        self.ask(ctx, move || {
+            if session::unsafe_destination(&source, &file) {
+                return vec![
+                    tr!(
+                        "Ahí no: está en lo que quieres recuperar. Usa otro disco",
+                        "Not there: it is inside what you want to recover. Use another disk"
+                    )
+                    .into(),
+                ];
+            }
+            let done = session::catalog(&source, &mut |_, _| {}).and_then(|(lines, summary)| {
+                std::fs::write(&file, lines.join("\n") + "\n")?;
+                Ok(summary)
+            });
+            vec![match done {
+                Ok(summary) => format!("✔ {summary}: {}", file.display()),
+                Err(e) => format!("✖ {}", explain(e)),
+            }]
+        });
+    }
+
+    /// Pide el vídeo cortado, uno sano de la misma cámara y dónde dejar el nuevo.
+    fn repair_video(&mut self, ctx: &egui::Context) {
+        let video = |title: &str| {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter(tr!("Vídeo", "Video"), &["mp4", "mov", "m4v"])
+        };
+        let Some(broken) = video(tr!("El vídeo cortado", "The cut video")).pick_file() else {
+            return;
+        };
+        let Some(good) = video(tr!(
+            "Uno sano de la misma cámara",
+            "A good one from the same camera"
+        ))
+        .pick_file() else {
+            return;
+        };
+        let Some(new) = video(tr!("Guardar el nuevo como", "Save the new one as")).save_file()
+        else {
+            return;
+        };
+        self.ask(ctx, move || {
+            vec![match mp4fix::repair(&broken, &good, &new) {
+                Ok(frames) => trf!(
+                    "✔ Vídeo reconstruido: {frames} fotogramas, sin audio.",
+                    "✔ Video rebuilt: {frames} frames, no audio."
+                ),
+                Err(e) => format!("✖ {e}"),
+            }]
+        });
     }
 
     /// Lanza el motor en su hilo.
@@ -533,7 +649,7 @@ impl App {
         for warning in &self.warnings {
             ui.colored_label(AMBER, format!("⚠ {warning}"));
         }
-        if self.task == Task::Clone {
+        if self.task != Task::Wipe {
             self.answer_lines(ui);
         }
         let mut chosen = None;
@@ -605,6 +721,13 @@ impl App {
                     }]
                 });
             }
+            if self.task == Task::Recover
+                && ui
+                    .button(tr!("Reparar un vídeo cortado…", "Repair a cut video…"))
+                    .clicked()
+            {
+                self.repair_video(ui.ctx());
+            }
             if ui.button(tr!("Actualizar lista", "Refresh list")).clicked() {
                 self.sources = session::sources();
             }
@@ -622,6 +745,8 @@ impl App {
             self.dest = None;
             self.wipe = wipe::Wipe::default();
             self.onto = None;
+            self.repair = None;
+            self.close_drive();
             self.screen = Screen::Goal;
             self.answer.clear();
             self.asking = None;
@@ -709,9 +834,23 @@ impl App {
             .color(SOFT),
         );
         ui.add_space(8.0);
+        let busy = self.wipe.busy();
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::primary(tr!("Buscar", "Search"))).clicked() {
+            let search = theme::primary(tr!("Buscar", "Search"));
+            if ui.add_enabled(!busy, search).clicked() {
                 self.start(ui.ctx());
+            }
+            let gone = egui::Button::new(tr!("Lo que existió…", "What existed…"));
+            let why = tr!(
+                "NTFS: qué se borró y cuándo. ReFS: qué nombres hubo",
+                "NTFS: what was deleted and when. ReFS: which names it had"
+            );
+            if ui
+                .add_enabled(self.asking.is_none() && !busy, gone)
+                .on_hover_text(why)
+                .clicked()
+            {
+                self.list_gone(ui.ctx(), path.clone());
             }
             // Solo las unidades de Windows tienen instantáneas.
             let drive = path.to_string_lossy();
@@ -733,17 +872,72 @@ impl App {
                     });
                 }
             }
-            if ui.button(tr!("Volver", "Back")).clicked() {
+            let back = egui::Button::new(tr!("Volver", "Back"));
+            if ui.add_enabled(!busy, back).clicked() {
                 self.screen = Screen::Source;
             }
         });
         ui.add_space(8.0);
+        ui.collapsing(
+            tr!(
+                "El volumen no abre: reponer su arranque",
+                "The volume will not open: restore its boot sector"
+            ),
+            |ui| self.boot_repair(ui, &path.to_string_lossy()),
+        );
         ui.label(
             RichText::new(tr!(
                 "¿El disco falla? Cópialo primero con «Clonar» y busca en la copia",
                 "Is the disk failing? Copy it first with «Clone» and search the copy"
             ))
             .color(SOFT),
+        );
+    }
+
+    /// Lo hace `blueless-disk`, que confirma y guarda un diario para deshacerlo.
+    fn boot_repair(&mut self, ui: &mut egui::Ui, path: &str) {
+        ui.label(tr!(
+            "Escribe en el volumen. Antes, si puedes, clónalo. El diario va en otro disco.",
+            "This writes to the volume. Clone it first if you can. The journal goes on another disk."
+        ));
+        ui.add_enabled_ui(!self.wipe.busy(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let journal = || rfd::FileDialog::new().set_file_name("arranque.diario");
+                if ui
+                    .button(tr!(
+                        "Reponer: crear el diario…",
+                        "Restore: create the journal…"
+                    ))
+                    .clicked()
+                    && let Some(file) = journal().save_file()
+                {
+                    self.repair = Some(("arranque", file));
+                    self.wipe = wipe::Wipe::default();
+                }
+                if ui
+                    .button(tr!("Deshacer: abrir un diario…", "Undo: open a journal…"))
+                    .clicked()
+                    && let Some(file) = journal().pick_file()
+                {
+                    self.repair = Some(("deshacer", file));
+                    self.wipe = wipe::Wipe::default();
+                }
+            });
+        });
+        let Some((order, file)) = &self.repair else {
+            return;
+        };
+        ui.label(file.display().to_string());
+        let order = vec![
+            order.to_string(),
+            path.to_string(),
+            file.display().to_string(),
+        ];
+        self.wipe.run(
+            ui,
+            Some(order),
+            tr!("Revisar…", "Review…"),
+            tr!("Escribir en el volumen", "Write to the volume"),
         );
     }
 
@@ -906,6 +1100,7 @@ impl App {
     }
 
     fn restart(&mut self) {
+        self.close_drive();
         self.warnings.clear();
         self.screen = Screen::Source;
         self.engine = None;
@@ -1026,6 +1221,30 @@ impl App {
                         if ui.button(tr!("Empezar otra vez", "Start again")).clicked() {
                             self.restart();
                         }
+                    }
+                    if let Some((url, ..)) = &self.drive {
+                        let copy = tr!("Copiar dirección de la unidad", "Copy the drive address");
+                        if ui.button(copy).on_hover_text(url).clicked() {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                        if ui
+                            .button(tr!("Cerrar la unidad", "Close the drive"))
+                            .clicked()
+                        {
+                            self.close_drive();
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !running && self.results.len() > 0,
+                            egui::Button::new(tr!("Ver como unidad", "Browse as a drive")),
+                        )
+                        .on_hover_text(tr!(
+                            "Solo lectura y solo en este equipo. Conéctala con «Conectar a unidad de red» o «net use»",
+                            "Read-only and this computer only. Connect it with «Map network drive» or «net use»"
+                        ))
+                        .clicked()
+                    {
+                        self.open_drive();
                     }
                     if ui
                         .add_enabled(

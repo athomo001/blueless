@@ -2,7 +2,7 @@
 //! cada borrado con su nombre, carpeta y fecha, aunque ya no quede nada que recuperar.
 // shortcut: solo nombres que el propio diario mencione; lo anterior a él no aparece.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 
 use crate::sweep::{path, sweep};
@@ -75,26 +75,36 @@ pub fn catalog(
 }
 
 fn read(src: &mut dyn BlockSource, progress: &mut dyn FnMut(u64, u64)) -> Vec<Gone> {
-    let mut folders: HashMap<u64, (u64, String)> = HashMap::new();
-    let mut deleted = Vec::new();
-    let mut seen = HashSet::new();
+    // Las copias del diario interno de NTFS pisan los 2 últimos bytes de cada sector: un
+    // registro que no cruce ninguno vale más que otro que sí.
+    let mut folders: HashMap<u64, (u64, String, bool)> = HashMap::new();
+    let mut deleted: HashMap<(u64, u64), (Record, bool)> = HashMap::new();
     let end = src.len();
-    sweep(src, 0, end, 600, progress, &mut |_, chunk, own| {
+    sweep(src, 0, end, 600, progress, &mut |base, chunk, own| {
         for at in (0..own).step_by(8) {
             let Some(r) = record(&chunk[at..]) else {
                 continue;
             };
-            if r.folder {
-                folders.insert(r.file, (r.parent, r.name.clone()));
+            let start = base + at as u64;
+            let clean = (start / 512 + 1) * 512 - 2 >= start + le(&chunk[at..], 0, 4);
+            if r.folder && (clean || !folders.get(&r.file).is_some_and(|f| f.2)) {
+                folders.insert(r.file, (r.parent, r.name.clone(), clean));
             }
-            if r.reason & DELETED != 0 && seen.insert((r.file, r.when, r.name.clone())) {
-                deleted.push(r);
+            if r.reason & DELETED != 0 {
+                let key = (r.file, r.when);
+                if clean || !deleted.contains_key(&key) {
+                    deleted.insert(key, (r, clean));
+                }
             }
         }
     });
-    let mut out: Vec<Gone> = deleted
+    let folders = folders
         .into_iter()
-        .map(|r| Gone {
+        .map(|(file, (parent, name, _))| (file, (parent, name)))
+        .collect();
+    let mut out: Vec<Gone> = deleted
+        .into_values()
+        .map(|(r, _)| Gone {
             path: path(&folders, ROOT, r.parent, &r.name),
             when: r.when,
         })
@@ -138,6 +148,9 @@ mod tests {
         };
         let mut img = entry(40, 5, 0x10, 0x100, "Fotos");
         img.extend(entry(41, 40, 0x20, DELETED, "playa.jpg"));
+        // Una copia posterior con la carpeta pisada al final del sector.
+        img.resize(448, 0);
+        img.extend(entry(40, 5, 0x10, 0x100, "Fxtos"));
         img.resize(4096, 0);
         let found = read(&mut Mem(img), &mut |_, _| {});
         assert_eq!(found.len(), 1);

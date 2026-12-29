@@ -75,7 +75,9 @@ pub fn rebuild(src: &mut dyn BlockSource, f: &Found, claimed: &[(u64, u64)]) -> 
         });
     }
     if mark == b"moov" {
-        let bytes = mp4_join(&all, f.size as usize, cluster, &mut spent)?;
+        let size = f.size as usize;
+        let bytes = mp4_join(&all, size, cluster, &mut spent)
+            .or_else(|| mp4_pieces(&all, size, cluster, &mut spent))?;
         return Some(Rebuilt {
             bytes,
             proven: false,
@@ -311,6 +313,76 @@ fn mp4_join(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Opti
         }
     }
     only
+}
+
+/// Vídeo en tres trozos o más: donde dos fotogramas seguidos dejan de cuadrar se busca el
+/// salto que los arregla. El `moov` dice cuánto suman todos los huecos. Si en algún salto
+/// caben dos resultados distintos, no se entrega.
+// shortcut: solo saltos hacia delante y con fotogramas menores que el cluster.
+fn mp4_pieces(window: &[u8], size: usize, cluster: usize, spent: &mut u64) -> Option<Vec<u8>> {
+    let tables = window.windows(4).enumerate().filter_map(|(name, w)| {
+        let start = name.checked_sub(4).filter(|_| w == b"moov")?;
+        let length = number(window, start, 4).filter(|&l| (8..size).contains(&l))?;
+        let total = start.checked_sub(size - length)?;
+        let fits = total > 0 && total % cluster == 0 && start + length <= window.len();
+        let moov = fits.then(|| &window[start + 8..start + length])?;
+        Some((size - length, total, frames(moov)?))
+    });
+    for (origin, total, frames) in tables {
+        if frames
+            .iter()
+            .any(|f| f.0.checked_add(f.1).is_none_or(|e| e > origin))
+        {
+            continue;
+        }
+        let mut file = window.get(..size)?.to_vec();
+        let (mut shift, mut done) = (0, 0);
+        for k in 0..frames.len() {
+            let pair = &frames[k..(k + 2).min(frames.len())];
+            if whole(&file, pair).is_ok() {
+                continue;
+            }
+            let last = frames[(k + 2).min(frames.len() - 1)];
+            let (from, to) = (frames[k].0, last.0 + last.1);
+            let first = (from + 1).max(done + 1).next_multiple_of(cluster);
+            let end = pair[pair.len() - 1].0 + pair[pair.len() - 1].1;
+            let mut found: Option<(usize, usize, Vec<u8>)> = None;
+            for cut in (first..end).step_by(cluster) {
+                for new in (shift + cluster..=total).step_by(cluster) {
+                    file[cut..to].copy_from_slice(&window[cut + new..to + new]);
+                    let fits = whole(&file, pair).is_ok();
+                    if fits {
+                        match &found {
+                            Some(other) if other.2 != file[from..to] => return None,
+                            Some(_) => {}
+                            None => found = Some((cut, new, file[from..to].to_vec())),
+                        }
+                    }
+                    file[cut..to].copy_from_slice(&window[cut + shift..to + shift]);
+                    *spent += (to - cut) as u64;
+                    if *spent > BUDGET {
+                        return None;
+                    }
+                }
+            }
+            let (cut, new, _) = found?;
+            file[cut..].copy_from_slice(&window[cut + new..size + new]);
+            (shift, done) = (new, cut);
+        }
+        // Un salto entre el último fotograma y el `moov` solo vale si no hay duda de dónde.
+        if shift != total {
+            let end = frames.iter().map(|f| f.0 + f.1).max()?;
+            let cut = end.max(done + 1).next_multiple_of(cluster);
+            if cut > origin || cut + cluster <= origin {
+                continue;
+            }
+            file[cut..].copy_from_slice(&window[cut + total..size + total]);
+        }
+        if whole(&file, &frames).is_ok() {
+            return Some(file);
+        }
+    }
+    None
 }
 
 /// JPEG no trae sumas: solo se acepta si los marcadores cuadran y todas las uniones
@@ -576,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn a_video_in_two_pieces_is_joined_by_its_frame_lengths() {
+    fn a_video_in_pieces_is_joined_by_its_frame_lengths() {
         let boxed = |name: &str, body: &[u8]| {
             let size = (body.len() as u32 + 8).to_be_bytes();
             [&size[..], name.as_bytes(), body].concat()
@@ -617,7 +689,19 @@ mod tests {
         disk.resize(disk.len() + 4096, 0);
         let mut spent = 0;
         let back = mp4_join(&disk, video.len(), 512, &mut spent);
-        assert_eq!(back, Some(video));
+        assert_eq!(back.as_ref(), Some(&video));
+
+        // Cuatro trozos: tres huecos ajenos.
+        let mut disk = Vec::new();
+        for (i, chunk) in video.chunks(512).enumerate() {
+            if [1, 3, 5].contains(&i) {
+                disk.extend([0xEE; 512]);
+            }
+            disk.extend(chunk);
+        }
+        disk.resize(disk.len() + 4096, 0);
+        assert_eq!(mp4_join(&disk, video.len(), 512, &mut spent), None);
+        assert_eq!(mp4_pieces(&disk, video.len(), 512, &mut spent), Some(video));
     }
 
     #[test]

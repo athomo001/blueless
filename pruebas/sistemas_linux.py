@@ -4,7 +4,7 @@ que Blueless recupera.
 Solo Linux con sudo, en la integración continua. Trabaja con imágenes en una carpeta
 temporal y dispositivos `loop` sobre ellas; no toca ningún disco.
 """
-import hashlib, os, random, subprocess, sys, tempfile
+import re, hashlib, os, random, subprocess, sys, tempfile
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -128,16 +128,31 @@ def sistema(trabajo, mkfs, megas, opciones=()):
         escribir_y_borrar(trabajo, img, montar)
         return img
     # Diagnóstico: dónde estaba cada archivo y cómo queda su inodo al borrarlo.
-    inodos = []
+    inodos, tramos = [], []
 
     def mirar(montaje):
         for ruta in sorted(montaje.rglob("*")):
             inodos.append(ruta.stat().st_ino)
             print(ruta.relative_to(montaje), inodos[-1])
             if ruta.is_file():
-                print(sudo("xfs_bmap", "-v", ruta))
+                mapa = sudo("xfs_bmap", "-v", ruta)
+                print(mapa)
+                if ruta.name == "grande.bin":
+                    # «…: 164032..170175  1 (192..6335)  6144», en sectores de 512.
+                    tramos.extend(re.findall(r"\s(\d+)\s+\((\d+)\.\.\d+\)\s+(\d+)", mapa))
 
     escribir_y_borrar(trabajo, img, montar, mirar)
+    # Diagnóstico: ¿queda en algún sitio (diario incluido) el tramo del archivo grande?
+    datos = img.read_bytes()
+    bloque, bits = int.from_bytes(datos[4:8], "big"), datos[124]
+    for grupo, desde, largo in tramos:
+        inicio = int(grupo) << bits | int(desde) * 512 // bloque
+        marca = (inicio << 21 | int(largo) * 512 // bloque).to_bytes(16, "big")
+        donde, en = [], datos.find(marca)
+        while en >= 0 and len(donde) < 20:
+            donde.append(en)
+            en = datos.find(marca, en + 1)
+        print(f"tramo de grande.bin ({marca.hex()}) en los bytes: {donde}")
     for inodo in inodos:
         print(f"-- inodo {inodo}")
         print(sudo("xfs_db", "-r", "-c", f"inode {inodo}", "-c", "type data", "-c", "print", img))

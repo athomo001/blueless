@@ -41,6 +41,16 @@ jobs:
         if: success() || failure()
       - run: python3 pruebas/contenedores.py
         if: success() || failure()
+      - run: sudo apt-get install -y ffmpeg
+        if: success() || failure()
+      # Nueva: mide y avisa sin bloquear hasta que haya pasado una vez.
+      - run: python3 pruebas/reparar_video.py
+        if: success() || failure()
+        continue-on-error: true
+      - run: sudo apt-get install -y ntfs-3g
+        if: success() || failure()
+      - run: python3 pruebas/arranque.py
+        if: success() || failure()
 
   # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
   # arranquen también en distribuciones que no estén al día.
@@ -81,6 +91,9 @@ jobs:
         if: success() || failure()
       - run: python pruebas/versiones_windows.py
         if: success() || failure()
+      - run: python pruebas/catalogo_windows.py
+        if: success() || failure()
+        continue-on-error: true
 
   # RS-03: todo lo leído es hostil. Unos minutos por ejecución; la campaña de 24 h
   # (CA-05) queda para antes de publicar.
@@ -122,8 +135,10 @@ jobs:
       - uses: actions/checkout@v5
       - run: python3 pruebas/nist.py
 
+  # No bloquea: GitHub a veces no asigna máquina de macOS.
   macos:
     runs-on: macos-latest
+    continue-on-error: true
     env:
       BLUELESS_LANG: es
     steps:

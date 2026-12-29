@@ -2,6 +2,7 @@
 
 pub mod apfs;
 pub mod audit;
+pub mod boot;
 pub mod btrfs;
 pub mod carve;
 mod container;
@@ -13,6 +14,7 @@ pub mod lang;
 pub mod linux;
 pub mod luks;
 mod lznt1;
+pub mod mp4fix;
 pub mod ntfs;
 mod pool;
 pub mod rebuild;
@@ -20,6 +22,7 @@ pub mod session;
 pub mod shadow;
 mod sweep;
 mod title;
+pub mod usn;
 pub mod validate;
 pub mod xfs;
 

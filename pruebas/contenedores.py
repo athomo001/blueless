@@ -65,8 +65,12 @@ def main():
             assert nuestro.stat().st_size < len(datos) // 2, "no comprimió"
             correr("ewfverify", "-d", "sha1", nuestro)
             correr("ewfexport", "-u", "-t", trabajo / "vuelta", "-f", "raw", nuestro)
-            vuelta = next(trabajo.glob("vuelta*"))
-            assert vuelta.read_bytes() == datos, "libewf no lee lo mismo"
+            # ewfexport deja además un `.info` con el mismo principio de nombre.
+            exportados = {p.name: p.stat().st_size for p in trabajo.glob("vuelta*")}
+            vuelta = trabajo / "vuelta.raw"
+            leido = vuelta.read_bytes() if vuelta.is_file() else b""
+            primero = next((i for i, (a, b) in enumerate(zip(leido, datos)) if a != b), None)
+            assert leido == datos, f"libewf no lee lo mismo: {exportados}, primera diferencia en {primero}"
             comparar("e01-propio", nuestro)
             print("libewf abre el E01 de Blueless")
         except AssertionError as e:

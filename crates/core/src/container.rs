@@ -647,9 +647,13 @@ pub fn write_e01<W: Write + Seek>(
     while pos < sectors * 512 {
         let start = out.stream_position()?;
         out.write_all(&[0; 76])?;
-        let base = start + 76;
+        let data_start = start + 76;
+        // Con las posiciones absolutas mientras quepan en 31 bits: así da igual si el
+        // lector aplica o no la base de la tabla.
+        let fits = data_start + (E01_GROUP * (E01_CHUNK + 4)) as u64 <= 0x7FFF_FFFF;
+        let base = if fits { 0 } else { data_start };
         let mut table = Vec::new();
-        let mut at = base;
+        let mut at = data_start;
         while pos < sectors * 512 && table.len() < E01_GROUP * 4 {
             if crate::halted() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -673,7 +677,7 @@ pub fn write_e01<W: Write + Seek>(
             progress(pos.min(total));
         }
         out.seek(SeekFrom::Start(start))?;
-        out.write_all(&descriptor("sectors", at - base, at))?;
+        out.write_all(&descriptor("sectors", at - data_start, at))?;
         out.seek(SeekFrom::Start(at))?;
         let mut body = vec![0; 24];
         body[..4].copy_from_slice(&(table.len() as u32 / 4).to_le_bytes());

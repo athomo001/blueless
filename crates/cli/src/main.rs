@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{ImageFile, diagnose, image, luks, shadow};
+use blueless_core::{ImageFile, diagnose, image, luks, mp4fix, shadow, usn};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
@@ -23,6 +23,8 @@ const USAGE: &str = r#"Uso:
   blueless show     <sesion> [texto] [--state probable,dudoso] [--json]
   blueless restore  <sesion> <carpeta> [texto] [--state ...]  (lo recupera sin volver a buscar)
   blueless versiones E: <carpeta>            (Windows: desde las instantáneas; administrador)
+  blueless catalogo <origen>                 (NTFS: qué se borró y cuándo, según su diario)
+  blueless reparar  <roto.mp4> <sano.mp4> <nuevo.mp4>  (vídeo cortado; el sano, de la misma cámara)
   blueless check    <archivo>                (¿está íntegro o mezclado?)
 El origen es una imagen (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
@@ -45,6 +47,8 @@ const USAGE_EN: &str = r#"Usage:
   blueless show     <session> [text] [--state probable,doubtful] [--json]
   blueless restore  <session> <folder> [text] [--state ...]  (recovers without searching again)
   blueless versiones E: <folder>             (Windows: from snapshots; administrator)
+  blueless catalogo <source>                 (NTFS: what was deleted and when, from its journal)
+  blueless reparar  <broken.mp4> <good.mp4> <new.mp4>  (cut video; the good one, same camera)
   blueless check    <file>                   (is it intact or mixed?)
 The source is an image (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
@@ -150,6 +154,17 @@ fn main() -> ExitCode {
             })
         }
         [Some("check"), _] => check_file(path(1)),
+        [Some("catalogo"), _] => show_catalog(path(1)),
+        [Some("reparar"), _, _, _] => mp4fix::repair(path(1), path(2), path(3)).map(|frames| {
+            say!(
+                "{}",
+                trf!(
+                    "Vídeo reconstruido: {frames} fotogramas, sin audio.",
+                    "Video rebuilt: {frames} frames, no audio."
+                )
+            );
+            0
+        }),
         [Some("hash"), _] => session::sha256(path(1)).map(|h| {
             say!("{h}");
             0
@@ -243,6 +258,42 @@ fn check_file(path: &Path) -> io::Result<usize> {
         Verdict::Broken(why) => say!("{}", trf!("dañado: {why}", "damaged: {why}")),
     }
     Ok(usize::from(matches!(verdict, Verdict::Broken(_))))
+}
+
+/// Fecha UTC a partir de segundos desde 1970.
+fn date(seconds: u64) -> String {
+    let (day, rest) = (seconds / 86_400, seconds % 86_400);
+    // Calendario gregoriano con el año empezando en marzo.
+    let z = day + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    format!(
+        "{year:04}-{month:02}-{d:02} {:02}:{:02}",
+        rest / 3600,
+        rest / 60 % 60
+    )
+}
+
+fn show_catalog(source: &Path) -> io::Result<usize> {
+    let found = usn::catalog(source, &mut |done, total| {
+        eprint!("\r{}%   ", done * 100 / total.max(1));
+    })?;
+    eprintln!();
+    for gone in &found {
+        say!("{}  {}", date(gone.when), printable(&gone.path));
+    }
+    let count = found.len();
+    say!(
+        "{}",
+        trf!("{count} borrados anotados", "{count} recorded deletions")
+    );
+    Ok(0)
 }
 
 fn show_layout(path: &Path) -> io::Result<usize> {

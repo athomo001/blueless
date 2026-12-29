@@ -171,13 +171,13 @@ fn restarts(d: &[u8]) -> Result<(), Option<usize>> {
     Err(Some(d.len()))
 }
 
-fn number(d: &[u8], at: usize, bytes: usize) -> Option<usize> {
+pub(crate) fn number(d: &[u8], at: usize, bytes: usize) -> Option<usize> {
     let raw = d.get(at..at.checked_add(bytes)?)?;
     Some(raw.iter().fold(0, |n, &b| n << 8 | usize::from(b)))
 }
 
 /// Las cajas que hay dentro de `d`, como (nombre, contenido).
-fn inside(mut d: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(crate) fn inside(mut d: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
         let size = number(d, 0, 4)?;
         let (this, rest) = d.split_at_checked(size).filter(|_| size >= 8)?;
@@ -186,13 +186,13 @@ fn inside(mut d: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-fn child<'a>(d: &'a [u8], name: &str) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(d: &'a [u8], name: &str) -> Option<&'a [u8]> {
     inside(d).find(|b| b.0 == name.as_bytes()).map(|b| b.1)
 }
 
 /// Dónde está cada fotograma, (posición, longitud, bytes del prefijo de cada unidad),
 /// según las tablas del `moov`. Solo H.264 y H.265.
-fn frames(moov: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
+pub(crate) fn frames(moov: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
     let mut out = Vec::new();
     for (_, trak) in inside(moov).filter(|b| b.0 == b"trak") {
         let Some(table) = child(trak, "mdia")

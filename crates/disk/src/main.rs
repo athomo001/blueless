@@ -3,6 +3,7 @@
 
 mod clone;
 mod linux;
+mod repair;
 
 use blueless_core::{tr, trf};
 use std::io::{self, BufRead, Write};
@@ -15,6 +16,8 @@ const USAGE: &str = r"Uso (como administrador):
   blueless-disk seguro E:    escribe ceros en todo el volumen y lo formatea
   blueless-disk ceros  2     escribe ceros en todo el disco número 2, tablas incluidas
   blueless-disk clonar \\.\PhysicalDrive1 2   copia un disco encima del disco número 2
+  blueless-disk arranque \\.\E: D:\diario   repone el arranque dañado desde su copia
+  blueless-disk deshacer \\.\E: D:\diario   lo deja como estaba
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
 
@@ -23,6 +26,8 @@ const USAGE_LINUX: &str = "Uso (con sudo; mira los nombres con lsblk):
   blueless-disk seguro /dev/sdb1    escribe ceros en toda la partición y la formatea
   blueless-disk ceros  /dev/sdb     escribe ceros en todo el disco, tablas incluidas
   blueless-disk clonar /dev/sdb /dev/sdc   copia un disco encima de otro
+  blueless-disk arranque /dev/sdb1 diario  repone el arranque dañado desde su copia
+  blueless-disk deshacer /dev/sdb1 diario  lo deja como estaba
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
 
@@ -31,6 +36,8 @@ const USAGE_EN: &str = r"Usage (as administrator):
   blueless-disk seguro E:    writes zeros over the whole volume and formats it
   blueless-disk ceros  2     writes zeros over the whole disk number 2, tables included
   blueless-disk clonar \\.\PhysicalDrive1 2   copies a disk over disk number 2
+  blueless-disk arranque \\.\E: D:\journal  restores a damaged boot sector from its copy
+  blueless-disk deshacer \\.\E: D:\journal  puts it back as it was
 On SSDs, flash drives and cards, overwriting does not guarantee erasure: the
 controller keeps blocks the system cannot reach.";
 
@@ -39,6 +46,8 @@ const USAGE_LINUX_EN: &str = "Usage (with sudo; see the names with lsblk):
   blueless-disk seguro /dev/sdb1    writes zeros over the whole partition and formats it
   blueless-disk ceros  /dev/sdb     writes zeros over the whole disk, tables included
   blueless-disk clonar /dev/sdb /dev/sdc   copies a disk over another
+  blueless-disk arranque /dev/sdb1 journal  restores a damaged boot sector from its copy
+  blueless-disk deshacer /dev/sdb1 journal  puts it back as it was
 On SSDs, flash drives and cards, overwriting does not guarantee erasure: the
 controller keeps blocks the system cannot reach.";
 
@@ -333,6 +342,8 @@ fn main() -> ExitCode {
     blueless_core::lang::detect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["clonar", source, target] => clone::clone(source, target),
+        ["arranque", target, journal] => repair::repair(target, journal),
+        ["deshacer", target, journal] => repair::undo(target, journal),
         ["rapido", target] if windows => format_volume(target, false),
         ["seguro", target] if windows => format_volume(target, true),
         ["ceros", number] if windows && number.parse::<u32>().is_ok() => {

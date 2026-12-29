@@ -35,6 +35,7 @@ def main():
                                    capture_output=True, text=True)
                 print(r.stdout, r.stderr[-2000:])
                 assert r.returncode == 5, f"salió con {r.returncode}"
+                assert f"Ilegible: {CUANTOS * 512} bytes" in r.stdout, "se perdió más de lo dañado"
             finally:
                 sudo("dmsetup", "remove", "--retry", "bluelessmalo")
         finally:

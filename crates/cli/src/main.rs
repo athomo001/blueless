@@ -15,6 +15,7 @@ const USAGE: &str = r#"Uso:
   blueless diagnose <origen>
   blueless image    <origen> <destino.img> [--compacta | --solo-datos] [--caso "texto"]
                                              (copiar primero un disco que falla; reanudable)
+                                             (destino .E01: comprimida)
   blueless hash     <archivo>                (SHA-256)
   blueless verify   <destino.img>            (¿sigue igual que al copiarla?)
   blueless scan     <origen> [--rapido] [--tipos jpg,pdf] [--sesion <sesion>] [--json]
@@ -23,7 +24,7 @@ const USAGE: &str = r#"Uso:
   blueless restore  <sesion> <carpeta> [texto] [--state ...]  (lo recupera sin volver a buscar)
   blueless versiones E: <carpeta>            (Windows: desde las instantáneas; administrador)
   blueless check    <archivo>                (¿está íntegro o mezclado?)
-El origen es una imagen (.img/.dd), una unidad o un disco: en Windows \\.\E: o
+El origen es una imagen (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), una unidad o un disco: en Windows \\.\E: o
 \\.\PhysicalDrive1 (como administrador); en Linux /dev/sdb1 o /dev/sdb (con sudo).
 Varios discos de un RAID o LVM de Linux: conjunto:a.img,b.img,c.img
 Cifrado LUKS: luks:<origen> (pide la contraseña)
@@ -36,6 +37,7 @@ const USAGE_EN: &str = r#"Usage:
   blueless diagnose <source>
   blueless image    <source> <target.img> [--compacta | --solo-datos] [--caso "text"]
                                              (copy a failing disk first; resumable)
+                                             (a .E01 target is compressed)
   blueless hash     <file>                   (SHA-256)
   blueless verify   <target.img>             (is it still as copied?)
   blueless scan     <source> [--rapido] [--types jpg,pdf] [--session <session>] [--json]
@@ -44,7 +46,7 @@ const USAGE_EN: &str = r#"Usage:
   blueless restore  <session> <folder> [text] [--state ...]  (recovers without searching again)
   blueless versiones E: <folder>             (Windows: from snapshots; administrator)
   blueless check    <file>                   (is it intact or mixed?)
-The source is an image (.img/.dd), a drive or a disk: on Windows \\.\E: or
+The source is an image (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), a drive or a disk: on Windows \\.\E: or
 \\.\PhysicalDrive1 (as administrator); on Linux /dev/sdb1 or /dev/sdb (with sudo).
 Several disks of a Linux RAID or LVM: conjunto:a.img,b.img,c.img
 LUKS encryption: luks:<source> (asks for the passphrase)

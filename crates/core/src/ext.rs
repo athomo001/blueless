@@ -3,6 +3,7 @@
 //! Desde Linux 5.13 el borrado limpia el nombre, y el tamaño y el mapa del inodo
 //! se ponen a cero: casi todo sale de las copias antiguas que guarda el journal.
 
+use crate::tr;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, UNIX_EPOCH};
@@ -590,12 +591,20 @@ pub fn scan(
     size: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<Scan> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "no es un volumen ext legible");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("no es un volumen ext legible", "not a readable ext volume"),
+        )
+    };
     let size = size.min(src.len().saturating_sub(start));
     let v = open(src, start, size).ok_or_else(invalid)?;
     if v.incompat & 0x10 != 0 {
         // shortcut: meta_bg reparte la tabla de grupos; mke2fs no lo usa por defecto.
-        return Err(io::Error::other("ext con meta_bg: todavía no soportado"));
+        return Err(io::Error::other(tr!(
+            "ext con meta_bg: todavía no soportado",
+            "ext with meta_bg: not supported yet"
+        )));
     }
     let mut r = Reader {
         src,
@@ -667,9 +676,11 @@ pub fn scan(
     let mut done_folders = HashSet::new();
     for (tid, ino, inode) in candidates {
         if inode.folder() {
-            if done_folders.insert(ino)
+            // Borrada, su inodo de ahora no tiene bloques: hay que llegar a la copia antigua.
+            if !done_folders.contains(&ino)
                 && let Some(map) = r.map(&inode)
             {
+                done_folders.insert(ino);
                 folders.push((ino, map));
             }
             continue;

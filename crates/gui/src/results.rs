@@ -1,12 +1,14 @@
 //! La pantalla de resultados: árbol de carpetas o tipos, miniaturas, vista previa
 //! y selección de lo que se va a recuperar.
 
+use blueless_core::{tr, trf};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use blueless_core::ImageFile;
+use blueless_core::lang::state_label;
 use blueless_core::session::{self, Item, Origin};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, vec2};
 use hayro::hayro_interpret::InterpreterSettings;
@@ -66,20 +68,20 @@ impl Node {
 fn extension(name: &str) -> String {
     match name.rsplit_once('.') {
         Some((_, e)) if e.len() <= 5 && !e.contains('/') => e.to_ascii_lowercase(),
-        _ => "otros".into(),
+        _ => tr!("otros", "other").into(),
     }
 }
 
 fn category(ext: &str) -> &'static str {
     match ext {
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "heic" | "raw" | "cr2" | "cr3" | "nef" => {
-            "Imágenes"
+            tr!("Imágenes", "Images")
         }
-        "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "wmv" | "mpg" => "Vídeos",
-        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "wma" => "Audio",
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "3gp" | "wmv" | "mpg" => tr!("Vídeos", "Videos"),
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "wma" => tr!("Audio", "Audio"),
         "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "odt" | "ods" | "odp"
-        | "txt" | "csv" => "Documentos",
-        _ => "Otros",
+        | "txt" | "csv" => tr!("Documentos", "Documents"),
+        _ => tr!("Otros", "Other"),
     }
 }
 
@@ -174,19 +176,17 @@ pub const LOOK: &str = "blueless-vista";
 
 /// Tipos que se pueden abrir con su programa: nunca ejecutables ni guiones.
 fn openable(ext: &str) -> bool {
-    matches!(
-        category(ext),
-        "Imágenes" | "Vídeos" | "Audio" | "Documentos"
-    )
+    category(ext) != tr!("Otros", "Other")
 }
 
 /// Copia un archivo a `folder` y lo abre.
 fn open_copy(source: &Path, folder: &Path, item: &Item) -> std::io::Result<()> {
     // Un archivo recuperado puede ser malicioso: en Linux no se abre como root.
     if blueless_core::linux::caller().is_some() {
-        return Err(std::io::Error::other(
+        return Err(std::io::Error::other(tr!(
             "con permisos de administrador no se abren archivos: recupéralo primero",
-        ));
+            "files are not opened with administrator rights: recover it first"
+        )));
     }
     let _ = std::fs::remove_dir_all(folder);
     std::fs::create_dir_all(folder)?;
@@ -316,11 +316,14 @@ impl Results {
         let index = self.items.len();
         let ext = extension(&item.path);
         let folders: Vec<&str> = match item.from {
-            Origin::Raw { .. } => vec!["Reconstruidos por contenido", &ext],
+            Origin::Raw { .. } => vec![
+                tr!("Reconstruidos por contenido", "Rebuilt from content"),
+                &ext,
+            ],
             Origin::Entry(_) => {
                 let mut parts: Vec<&str> = item.path.split('/').collect();
                 parts.pop();
-                parts.insert(0, "Archivos del disco");
+                parts.insert(0, tr!("Archivos del disco", "Files on disk"));
                 parts
             }
         };
@@ -398,7 +401,10 @@ impl Results {
 
     fn tree_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (by_type, name) in [(false, "Ubicación"), (true, "Tipo de archivo")] {
+            for (by_type, name) in [
+                (false, tr!("Ubicación", "Location")),
+                (true, tr!("Tipo de archivo", "File type")),
+            ] {
                 if ui.selectable_label(self.by_type == by_type, name).clicked() {
                     self.by_type = by_type;
                     self.folder.clear();
@@ -449,16 +455,19 @@ impl Results {
         }
         ui.horizontal(|ui| {
             let mut all = !visible.is_empty() && visible.iter().all(|&i| self.checked[i]);
-            if ui.checkbox(&mut all, "Seleccionar todo").changed() {
+            if ui
+                .checkbox(&mut all, tr!("Seleccionar todo", "Select all"))
+                .changed()
+            {
                 self.mark(&visible, all);
             }
-            if !self.folder.is_empty() && ui.button("⬆ Subir").clicked() {
+            if !self.folder.is_empty() && ui.button(tr!("⬆ Subir", "⬆ Up")).clicked() {
                 self.folder.pop();
                 self.stale = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let edit = egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Buscar archivo")
+                    .hint_text(tr!("Buscar archivo", "Find file"))
                     .desired_width(200.0);
                 if ui.add(edit).changed() {
                     self.stale = true;
@@ -470,7 +479,9 @@ impl Results {
         let folders = self.shown.0.clone();
         let total = folders.len() + self.shown.1.len();
         if total == 0 {
-            ui.label(RichText::new("Todavía no hay nada aquí").color(SOFT));
+            ui.label(
+                RichText::new(tr!("Todavía no hay nada aquí", "Nothing here yet")).color(SOFT),
+            );
             return;
         }
         let columns = ((ui.available_width() / (CARD.x + 8.0)) as usize).max(1);
@@ -512,7 +523,7 @@ impl Results {
         let tab = egui::Rect::from_min_size(icon.min - vec2(0.0, 6.0), vec2(24.0, 12.0));
         ui.painter().rect_filled(tab, 4, yellow);
         ui.painter().rect_filled(icon, 6, yellow);
-        caption(ui, rect, name, &format!("{count} archivos"));
+        caption(ui, rect, name, &trf!("{count} archivos", "{count} files"));
         if check(ui, rect, &mut all) {
             let mut inside = Vec::new();
             if let Some(node) = self.root().at(&path) {
@@ -576,14 +587,21 @@ impl Results {
         // La copia no puede caer en lo que se está recuperando.
         if session::unsafe_destination(&self.source, &folder) {
             let Some(chosen) = rfd::FileDialog::new()
-                .set_title("Carpeta en otro disco para la copia")
+                .set_title(tr!(
+                    "Carpeta en otro disco para la copia",
+                    "Folder on another disk for the copy"
+                ))
                 .pick_folder()
             else {
                 return;
             };
             folder = chosen.join(LOOK);
             if session::unsafe_destination(&self.source, &folder) {
-                self.problem = "Ahí no: está en lo que quieres recuperar".into();
+                self.problem = tr!(
+                    "Ahí no: está en lo que quieres recuperar",
+                    "Not there: it is inside what you want to recover"
+                )
+                .into();
                 return;
             }
         }
@@ -602,9 +620,9 @@ impl Results {
         let Some(index) = self.current else { return };
         let item = &self.items[index];
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Vista previa").font(theme::semi(15.0)));
+            ui.label(RichText::new(tr!("Vista previa", "Preview")).font(theme::semi(15.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Cerrar").clicked() {
+                if ui.button(tr!("Cerrar", "Close")).clicked() {
                     self.problem.clear();
                     self.current = None;
                 }
@@ -612,7 +630,11 @@ impl Results {
         });
         ui.add(egui::Label::new(&item.path).wrap());
         let (mark, color) = crate::look(item.state);
-        let state = format!("{mark} {}  ·  {}", item.state, bytes(item.size));
+        let state = format!(
+            "{mark} {}  ·  {}",
+            state_label(item.state),
+            bytes(item.size)
+        );
         ui.colored_label(color, state);
         if !item.note.is_empty() {
             ui.label(RichText::new(&item.note).color(SOFT));
@@ -627,12 +649,15 @@ impl Results {
                     Err(_) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Preparando una copia…");
+                            ui.label(tr!("Preparando una copia…", "Preparing a copy…"));
                         });
                         ui.ctx().request_repaint_after(Duration::from_millis(200));
                     }
                 }
-            } else if ui.button("▶ Abrir para verlo").clicked() {
+            } else if ui
+                .button(tr!("▶ Abrir para verlo", "▶ Open to view it"))
+                .clicked()
+            {
                 self.open_outside(index, ui.ctx());
             }
             if !self.problem.is_empty() {
@@ -654,7 +679,13 @@ impl Results {
                 egui::ScrollArea::vertical().show(ui, |ui| ui.label(text));
             }
             Some(Shown::Nothing) => {
-                ui.label(RichText::new("Sin vista previa para este tipo de archivo").color(SOFT));
+                ui.label(
+                    RichText::new(tr!(
+                        "Sin vista previa para este tipo de archivo",
+                        "No preview for this file type"
+                    ))
+                    .color(SOFT),
+                );
             }
             None => {
                 ui.spinner();

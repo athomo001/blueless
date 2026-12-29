@@ -1,6 +1,7 @@
 //! Recuperación NTFS: barre todo el volumen en busca de registros FILE, también los
 //! que dejó un formato anterior. Solo lee el origen.
 
+use crate::tr;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +11,24 @@ use crate::{BlockSource, salvage, u16le, u32le, u64le};
 const CHUNK: usize = 1 << 20;
 const INDEX_BLOCK: usize = 4096;
 
+/// Un archivo que solo se conoce por la entrada que quedó en un índice.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    parent: (u64, u16),
+    name: String,
+    size: u64,
+    times: (u64, u64),
+}
+
+/// Archivos vistos en los índices: (registro, secuencia) → entrada.
+type Listing = HashMap<(u64, u16), Listed>;
+
+#[derive(Default)]
+struct Indexes {
+    folders: Folders,
+    files: Listing,
+}
+
 /// Carpetas vistas en los índices: (registro, secuencia) → padre, secuencia del
 /// padre y nombre. `None` si dos entradas se contradicen.
 // shortcut: un índice del formato nuevo puede coincidir en número y secuencia con
@@ -18,7 +37,7 @@ type Folders = HashMap<(u64, u16), Option<(u64, u16, String)>>;
 
 /// Lee un bloque `INDX`, también el hueco donde quedan las entradas borradas. De ahí
 /// salen los nombres de carpetas cuyo registro ya se sobrescribió.
-fn index_folders(mut block: Vec<u8>, out: &mut Folders) {
+fn index_entries(mut block: Vec<u8>, out: &mut Indexes) {
     if !fixup(&mut block) {
         return;
     }
@@ -36,7 +55,6 @@ fn index_folders(mut block: Vec<u8>, out: &mut Folders) {
             || len < 16 + key
             || len % 8 != 0
             || !matches!(space, 0 | 1 | 3)
-            || u32le(name, 56) & 0x1000_0000 == 0
         {
             continue;
         }
@@ -45,8 +63,19 @@ fn index_folders(mut block: Vec<u8>, out: &mut Folders) {
         };
         let (own, parent) = (u64le(entry, 0), u64le(name, 0));
         let low = 0xFFFF_FFFF_FFFF;
+        let id = (own & low, (own >> 48) as u16);
+        if u32le(name, 56) & 0x1000_0000 == 0 {
+            out.files.entry(id).or_insert_with(|| Listed {
+                parent: (parent & low, (parent >> 48) as u16),
+                name: utf16(text),
+                size: u64le(name, 48),
+                times: (u64le(name, 8), u64le(name, 16)),
+            });
+            continue;
+        }
         let found = (parent & low, (parent >> 48) as u16, utf16(text));
-        out.entry((own & low, (own >> 48) as u16))
+        out.folders
+            .entry(id)
             .and_modify(|old| {
                 if old.as_ref() != Some(&found) {
                     *old = None;
@@ -152,6 +181,8 @@ struct Record {
     flags: u16,
     base: (u64, u16),
     current: bool,
+    /// 0 la tabla vigente y lo que no se sabe; 1, 2… tablas anteriores halladas.
+    generation: u8,
     offset: u64,
     name: Option<(u64, u16, String, u8)>, // padre, secuencia del padre, nombre, espacio
     attrs: Vec<Attr>,
@@ -329,6 +360,7 @@ fn parse(mut r: Vec<u8>, offset: u64) -> Option<Record> {
         flags: u16le(&r, 22),
         base: (base & 0xFFFF_FFFF_FFFF, (base >> 48) as u16),
         current: false,
+        generation: 0,
         offset,
         name: None,
         attrs: Vec::new(),
@@ -353,7 +385,7 @@ fn scan_records(
     src: &mut dyn BlockSource,
     g: &Geometry,
     ranges: &[(u64, u64)],
-    folders: &mut Folders,
+    indexes: &mut Indexes,
     progress: &mut dyn FnMut(u64, u64),
 ) -> (Vec<Record>, u64) {
     let mut out = Vec::new();
@@ -379,7 +411,7 @@ fn scan_records(
                     out.extend(parse(chunk[at..at + g.record].to_vec(), pos + at as u64));
                 }
                 if at + INDEX_BLOCK <= take && &chunk[at..at + 4] == b"INDX" {
-                    index_folders(chunk[at..at + INDEX_BLOCK].to_vec(), folders);
+                    index_entries(chunk[at..at + INDEX_BLOCK].to_vec(), indexes);
                 }
             }
             done += (stop - pos).min(CHUNK as u64);
@@ -420,7 +452,7 @@ fn current_mft(
         if next.is_empty() {
             break;
         }
-        let (more, lost) = scan_records(src, g, &next, &mut Folders::new(), progress);
+        let (more, lost) = scan_records(src, g, &next, &mut Indexes::default(), progress);
         // El primer registro suelto ya viene dentro del primer tramo.
         if read.is_empty() {
             records.clear();
@@ -446,7 +478,10 @@ fn read_runs(
     let incomplete = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "ubicación fuera del volumen o incompleta",
+            tr!(
+                "ubicación fuera del volumen o incompleta",
+                "location outside the volume or incomplete"
+            ),
         )
     };
     let mut buf = vec![0; CHUNK];
@@ -567,6 +602,7 @@ fn path_of(
             c.iter().map(|&p| &records[p]).find(|r| {
                 // El padre debe ser de la misma generación que el hijo.
                 r.current == records[i].current
+                    && r.generation == records[i].generation
                     && r.flags & 2 != 0
                     && (r.seq == seq || (r.flags & 1 == 0 && r.seq == seq.wrapping_add(1)))
             })
@@ -586,6 +622,101 @@ fn path_of(
                 break;
             }
         }
+    }
+    parts.reverse();
+    parts.join("/")
+}
+
+/// Dónde y con qué cluster se escribió una tabla anterior.
+#[derive(Clone, Copy)]
+struct Older {
+    cluster: u64,
+    /// Inicio de aquel volumen, en bytes desde el principio del origen.
+    start: u64,
+}
+
+/// El cluster con que se escribió un registro: lo delata cualquier atributo suyo.
+fn own_cluster(r: &Record) -> Option<u64> {
+    r.attrs.iter().find_map(|a| {
+        let clusters = a.last_vcn.wrapping_add(1);
+        let sized = a.start_vcn == 0 && a.flags == 0 && a.allocated > 0 && clusters > 0;
+        let c = sized.then(|| a.allocated / clusters)?;
+        (c.is_power_of_two() && (512..=2 << 20).contains(&c)).then_some(c)
+    })
+}
+
+/// Busca los registros 0 de tablas anteriores: su primer tramo dice dónde empezaba
+/// aquel volumen (01 §20 C). Marca los registros que caen en cada una.
+fn older_tables(g: &Geometry, records: &mut [Record]) -> Vec<Older> {
+    let mut out = Vec::new();
+    for zero in 0..records.len() {
+        let r = &records[zero];
+        let named = r.name.as_ref().is_some_and(|n| n.2 == "$MFT");
+        if r.current || r.number != 0 || !named || out.len() == 250 {
+            continue;
+        }
+        let Some(cluster) = own_cluster(r) else {
+            continue;
+        };
+        let parts = mft_runs(records, zero);
+        let Some(&(Some(first), _)) = parts.first() else {
+            continue;
+        };
+        let at = g.start.saturating_add(r.offset);
+        let Some(start) = first.checked_mul(cluster).and_then(|b| at.checked_sub(b)) else {
+            continue;
+        };
+        out.push(Older { cluster, start });
+        let generation = out.len() as u8;
+        for r in records.iter_mut().filter(|r| !r.current) {
+            let pos = g.start.saturating_add(r.offset);
+            let inside = parts.iter().any(|&(lcn, count)| {
+                let from = lcn.and_then(|l| l.checked_mul(cluster)?.checked_add(start));
+                from.is_some_and(|f| pos >= f && pos - f < count.saturating_mul(cluster))
+            });
+            if inside {
+                r.generation = generation;
+            }
+        }
+    }
+    out
+}
+
+/// La geometría con la que hay que leer el contenido de un registro.
+fn geometry_of(g: &Geometry, older: &[Older], r: &Record) -> Geometry {
+    if r.current {
+        return *g;
+    }
+    let end = g.start.saturating_add(g.size);
+    match r
+        .generation
+        .checked_sub(1)
+        .and_then(|i| older.get(usize::from(i)))
+    {
+        Some(o) => Geometry {
+            start: o.start,
+            size: end.saturating_sub(o.start),
+            cluster: o.cluster,
+            ..*g
+        },
+        // Sin su registro 0, se supone el mismo inicio y vale su propio cluster.
+        None => Geometry {
+            cluster: own_cluster(r).unwrap_or(g.cluster),
+            ..*g
+        },
+    }
+}
+
+fn listed_path(folders: &Folders, listed: &Listed) -> String {
+    let (mut parent, mut seq) = listed.parent;
+    let mut parts = vec![listed.name.clone()];
+    while parent != 5 && parts.len() < 128 {
+        let Some(Some((up, up_seq, name))) = folders.get(&(parent, seq)) else {
+            parts.push(format!("_huerfanos_{parent}"));
+            break;
+        };
+        parts.push(name.clone());
+        (parent, seq) = (*up, *up_seq);
     }
     parts.reverse();
     parts.join("/")
@@ -666,7 +797,12 @@ fn other_cluster(records: &[Record], cluster: u64) -> Option<u64> {
 /// Tramos ocupados de un volumen, sin escanearlo: solo su `$Bitmap`.
 pub fn in_use(src: &mut dyn BlockSource, start: u64, size: u64) -> io::Result<Vec<(u64, u64)>> {
     let size = size.min(src.len().saturating_sub(start));
-    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "mapa de ocupación ilegible");
+    let unreadable = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("mapa de ocupación ilegible", "unreadable allocation map"),
+        )
+    };
     let g = geometry(src, start, size)?.ok_or_else(unreadable)?;
     let at = g.mft.saturating_add(6 * g.record as u64);
     let mut raw = vec![0; g.record];
@@ -738,22 +874,30 @@ fn scan_with(
     let Some(g) = geometry(src, start, size)? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "no es un volumen NTFS legible",
+            tr!(
+                "no es un volumen NTFS legible",
+                "not a readable NTFS volume"
+            ),
         ));
     };
-    let mut folders = Folders::new();
+    let mut indexes = Indexes::default();
     let (mut records, unreadable) = match pass {
         Pass::Quick => current_mft(src, &g, progress),
         Pass::Nearby => {
             let from = g.mft.min(g.size);
             let zone = [(from, NEARBY.min(g.size - from))];
-            scan_records(src, &g, &zone, &mut folders, progress)
+            scan_records(src, &g, &zone, &mut indexes, progress)
         }
-        Pass::Full => scan_records(src, &g, &[(0, g.size)], &mut folders, progress),
+        Pass::Full => scan_records(src, &g, &[(0, g.size)], &mut indexes, progress),
     };
     let mft_unknown = !mark_current(&g, &mut records);
     let (used, complete_bitmap) = bitmap(src, &g, &records);
+    let older = older_tables(&g, &mut records);
     let other_cluster = other_cluster(&records, g.cluster);
+    let taken_now = allocated(&g, |c| {
+        used.get((c / 8) as usize)
+            .is_some_and(|b| b & (1 << (c % 8)) != 0)
+    });
 
     let mut by_number: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut extensions: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -799,15 +943,20 @@ fn scan_with(
         // Orden estable: ante dos fragmentos iguales gana el del registro base.
         attrs.sort_by(|a, b| (&a.stream, a.start_vcn).cmp(&(&b.stream, b.start_vcn)));
         let wof = attrs.iter().any(|a| a.stream == "WofCompressedData");
-        let path = path_of(&records, &by_number, &folders, i);
+        let path = path_of(&records, &by_number, &indexes.folders, i);
+        let geometry = geometry_of(&g, &older, r);
         for group in attrs.chunk_by(|a, b| a.stream == b.stream) {
             let first = group[0];
-            let (data, complete, conflict) = assemble(group, g.cluster);
+            let (data, complete, conflict) = assemble(group, geometry.cluster);
+            // Con otra geometría los números de cluster no son los de hoy: en bytes.
             let taken = match &data {
                 Data::Runs(runs) => runs.iter().any(|&(lcn, count)| {
-                    lcn.is_some_and(|l| {
-                        let end = l.saturating_add(count).min(used.len() as u64 * 8);
-                        (l..end).any(|c| used[(c / 8) as usize] & (1 << (c % 8)) != 0)
+                    let at = lcn
+                        .and_then(|l| l.checked_mul(geometry.cluster)?.checked_add(geometry.start));
+                    at.is_some_and(|at| {
+                        let end = at.saturating_add(count.saturating_mul(geometry.cluster));
+                        let i = taken_now.partition_point(|&(from, n)| from + n <= at);
+                        taken_now.get(i).is_some_and(|&(from, _)| from < end)
                     })
                 }),
                 Data::Resident(_) => false,
@@ -817,7 +966,7 @@ fn scan_with(
             let other = first.flags & 0x4000 != 0 || (first.flags & 0xFF != 0 && !packed);
             let state = if other || reparse || wof {
                 State::Unsupported
-            } else if !complete || first.size > g.size {
+            } else if !complete || first.size > geometry.size {
                 State::Incomplete
             } else if taken {
                 State::Overwritten
@@ -835,23 +984,44 @@ fn scan_with(
                 state,
                 data,
                 initialized: first.initialized,
-                geometry: g,
+                geometry,
                 unit: if packed { first.unit } else { 0 },
                 times: r.times,
             });
         }
     }
+    // Lo que solo queda en un índice: se sabe el nombre y el tamaño, no dónde estaba.
+    for (&(number, seq), listed) in &indexes.files {
+        let known = by_number.get(&number).is_some_and(|c| {
+            c.iter()
+                .any(|&i| records[i].seq == seq || records[i].seq == seq.wrapping_add(1))
+        });
+        if known || number < 24 {
+            continue;
+        }
+        found.push(Found {
+            path: listed_path(&indexes.folders, listed),
+            stream: None,
+            size: listed.size,
+            state: State::Incomplete,
+            data: Data::Runs(Vec::new()),
+            initialized: 0,
+            geometry: g,
+            unit: 0,
+            times: Times {
+                created: filetime(listed.times.0),
+                modified: filetime(listed.times.1),
+                local: false,
+            },
+        });
+    }
     found.sort_by(|a, b| (&a.path, &a.stream).cmp(&(&b.path, &b.stream)));
-    let allocated = allocated(&g, |c| {
-        used.get((c / 8) as usize)
-            .is_some_and(|b| b & (1 << (c % 8)) != 0)
-    });
     Ok(Scan {
         found,
         unreadable,
         mft_unknown,
         other_cluster,
-        allocated,
+        allocated: taken_now,
     })
 }
 
@@ -861,7 +1031,7 @@ pub fn extract(src: &mut dyn BlockSource, f: &Found, out: &mut dyn Write) -> io:
     if matches!(f.state, State::Incomplete | State::Unsupported) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "incompleto o no soportado",
+            tr!("incompleto o no soportado", "incomplete or unsupported"),
         ));
     }
     match &f.data {
@@ -880,7 +1050,12 @@ fn read_compressed(
     out: &mut dyn Write,
 ) -> io::Result<u64> {
     let g = &f.geometry;
-    let bad_data = || io::Error::new(io::ErrorKind::InvalidData, "compresión dañada");
+    let bad_data = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("compresión dañada", "damaged compression"),
+        )
+    };
     let unit_bytes = f.unit.checked_mul(g.cluster).ok_or_else(bad_data)?;
     if unit_bytes > 1 << 21 {
         return Err(bad_data());
@@ -1166,6 +1341,41 @@ mod tests {
         // La rápida no sale de la MFT vigente: el resto viejo queda para la profunda.
         let found = quick(&mut src, 0, len, &mut |_, _| {}).unwrap().found;
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn an_older_table_gives_back_its_own_geometry() {
+        let mut img = vec![0; 128 * 1024];
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[12] = 2;
+        img[13] = 8; // hoy: clusters de 4096
+        img[48] = 4;
+        img[64] = 0xF6;
+        img[16384..17408].copy_from_slice(&record(0, &[non_resident(&[0x11, 2, 4, 0], 8192)]));
+        // Antes: clusters de 2048 y el volumen empezaba 8 KiB más adelante.
+        let sized = |runs: &[u8], size: u64, clusters: u64| {
+            let mut a = non_resident(runs, size);
+            a[40..48].copy_from_slice(&(clusters * 2048).to_le_bytes());
+            a
+        };
+        let start = 8192;
+        let mft = start + 24 * 2048;
+        let zero = record(0, &[file_name("$MFT"), sized(&[0x11, 2, 24, 0], 4096, 2)]);
+        img[mft..mft + 1024].copy_from_slice(&zero);
+        let old = record(
+            30,
+            &[file_name("viejo.txt"), sized(&[0x11, 1, 40, 0], 9, 1)],
+        );
+        img[mft + 1024..mft + 2048].copy_from_slice(&old);
+        img[start + 40 * 2048..][..9].copy_from_slice(b"sigo aqui");
+
+        let mut src = Mem(img, Vec::new());
+        let len = src.len();
+        let found = scan(&mut src, 0, len, &mut |_, _| {}).unwrap().found;
+        let file = found.iter().find(|f| f.path == "viejo.txt").unwrap();
+        let mut out = Vec::new();
+        extract(&mut src, file, &mut out).unwrap();
+        assert_eq!(out, b"sigo aqui");
     }
 
     #[test]

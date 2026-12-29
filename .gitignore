@@ -21,3 +21,7 @@ desktop.ini
 /docs/
 /SPEC.md
 /CLAUDE.md
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/Cargo.lock

@@ -5,41 +5,46 @@ mod penguin;
 mod results;
 mod sponsor;
 mod theme;
+mod wipe;
 
+use blueless_core::{tr, trf};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use blueless_core::session::{self, Event, Options};
+use blueless_core::session::{self, CopyMode, Event, Options};
+use blueless_core::{lang, luks, shadow};
 use eframe::egui::{self, Color32, RichText};
 use penguin::{HEIGHT, Mood, Penguin, WIDTH};
 use results::{Results, bytes};
 use theme::{AMBER, BLUE, GREEN, RED, SOFT, TEAL};
 
 /// Qué se busca, como el asistente de Recuva.
-const KINDS: [(&str, &[&str]); 5] = [
-    ("Todo", &[]),
-    (
-        "Fotos",
-        &[
-            "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "cr3", "nef", "bmp", "tif",
-        ],
-    ),
-    (
-        "Documentos",
-        &[
-            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "odt", "ods", "odp", "txt",
-        ],
-    ),
-    (
-        "Música",
-        &["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma"],
-    ),
-    (
-        "Vídeos",
-        &["mp4", "mov", "avi", "mkv", "webm", "3gp", "wmv", "mpg"],
-    ),
-];
+fn kinds() -> [(&'static str, &'static [&'static str]); 5] {
+    [
+        (tr!("Todo", "All"), &[]),
+        (
+            tr!("Fotos", "Photos"),
+            &[
+                "jpg", "jpeg", "png", "gif", "heic", "raw", "cr2", "cr3", "nef", "bmp", "tif",
+            ],
+        ),
+        (
+            tr!("Documentos", "Documents"),
+            &[
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "odt", "ods", "odp", "txt",
+            ],
+        ),
+        (
+            tr!("Música", "Music"),
+            &["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma"],
+        ),
+        (
+            tr!("Vídeos", "Videos"),
+            &["mp4", "mov", "avi", "mkv", "webm", "3gp", "wmv", "mpg"],
+        ),
+    ]
+}
 
 /// Icono y color: el estado nunca se dice solo con color.
 fn look(state: &str) -> (&'static str, Color32) {
@@ -53,7 +58,7 @@ fn look(state: &str) -> (&'static str, Color32) {
 
 enum Message {
     Engine(Event),
-    Copied(Result<(u64, String), String>),
+    Copied(Result<session::Copied, String>),
     Finished(Result<usize, String>),
 }
 
@@ -64,8 +69,50 @@ enum Screen {
     Scan,
 }
 
+/// Qué se viene a hacer, con el nombre de sus pasos.
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Recover,
+    Clone,
+    Wipe,
+}
+
+fn tasks() -> [(Task, &'static str, Vec<&'static str>); 3] {
+    [
+        (
+            Task::Recover,
+            tr!("Recuperar", "Recover"),
+            vec![
+                tr!("Origen", "Source"),
+                tr!("Objetivo", "Goal"),
+                tr!("Resultados", "Results"),
+            ],
+        ),
+        (
+            Task::Clone,
+            tr!("Clonar", "Clone"),
+            vec![
+                tr!("Origen", "Source"),
+                tr!("Destino", "Target"),
+                tr!("Copia", "Copy"),
+            ],
+        ),
+        (
+            Task::Wipe,
+            tr!("Borrar", "Erase"),
+            vec![tr!("Disco", "Disk"), tr!("Borrado", "Erase")],
+        ),
+    ]
+}
+
 struct App {
     screen: Screen,
+    task: Task,
+    wipe: wipe::Wipe,
+    /// La contraseña que se está tecleando para un volumen LUKS.
+    passphrase: String,
+    /// Mientras haya resultados de un disco, que nada lo borre (BO-04).
+    hold: session::Hold,
     sources: Vec<(String, String)>,
     source: Option<(PathBuf, String)>,
     dest: Option<PathBuf>,
@@ -89,8 +136,15 @@ struct App {
     warnings: Vec<String>,
     finished: Option<Result<usize, String>>,
     copying: bool,
-    used_only: bool,
+    mode: CopyMode,
+    /// Número de caso, operador y notas para la auditoría.
+    case: [String; 3],
+    /// Disco de destino al clonar de disco a disco: (ruta, descripción).
+    onto: Option<(String, String)>,
     sponsor: sponsor::Panel,
+    /// Respuesta pendiente de una consulta lenta, y lo que contestó la última.
+    asking: Option<Receiver<Vec<String>>>,
+    answer: Vec<String>,
 }
 
 fn clock(d: Duration) -> String {
@@ -114,6 +168,10 @@ impl App {
         });
         Self {
             screen: Screen::Source,
+            task: Task::Recover,
+            wipe: wipe::Wipe::default(),
+            hold: Default::default(),
+            passphrase: String::new(),
             sources: session::sources(),
             source: None,
             dest: None,
@@ -136,8 +194,12 @@ impl App {
             warnings: Vec::new(),
             finished: None,
             copying: false,
-            used_only: false,
+            mode: CopyMode::Full,
+            case: Default::default(),
+            onto: None,
             sponsor: sponsor::Panel::default(),
+            asking: None,
+            answer: Vec::new(),
         }
     }
 
@@ -146,7 +208,8 @@ impl App {
         let Some((source, _)) = self.source.clone() else {
             return;
         };
-        let only = KINDS[self.kind].1;
+        self.hold = session::hold(&source);
+        let only = kinds()[self.kind].1;
         let deep = self.carve;
         let results = Results::new(source.clone(), ctx.clone());
         self.spawn(ctx, move |report| {
@@ -170,9 +233,18 @@ impl App {
             return;
         };
         if session::unsafe_destination(&source, &dest) {
-            self.warnings
-                .push("Ahí no: está en lo que quieres recuperar. Usa otro disco".into());
+            self.warnings.push(
+                tr!(
+                    "Ahí no: está en lo que quieres recuperar. Usa otro disco",
+                    "Not there: it is inside what you want to recover. Use another disk"
+                )
+                .into(),
+            );
             return;
+        }
+        // Una sesión guardada de un origen cifrado llega sin contraseña.
+        if !self.passphrase.is_empty() {
+            luks::set_passphrase(&std::mem::take(&mut self.passphrase));
         }
         let items = self.results.selected();
         self.dest = Some(dest.clone());
@@ -188,21 +260,21 @@ impl App {
             return;
         };
         let Some(file) = rfd::FileDialog::new()
-            .add_filter("Sesión de Blueless", &["blueless"])
+            .add_filter(tr!("Sesión de Blueless", "Blueless session"), &["blueless"])
             .set_file_name("busqueda.blueless")
             .save_file()
         else {
             return;
         };
         match session::save_session(&file, &source, self.results.items()) {
-            Ok(()) => self.status = "Sesión guardada".into(),
+            Ok(()) => self.status = tr!("Sesión guardada", "Session saved").into(),
             Err(e) => self.warnings.push(explain(e)),
         }
     }
 
     fn open_session(&mut self, ctx: &egui::Context) {
         let Some(file) = rfd::FileDialog::new()
-            .add_filter("Sesión de Blueless", &["blueless"])
+            .add_filter(tr!("Sesión de Blueless", "Blueless session"), &["blueless"])
             .pick_file()
         else {
             return;
@@ -219,6 +291,7 @@ impl App {
             results.push(item);
         }
         self.source = Some((source.clone(), source.display().to_string()));
+        self.hold = session::hold(&source);
         self.results = results;
         self.dest = None;
         self.engine = None;
@@ -231,7 +304,11 @@ impl App {
         (self.done, self.total) = (1, 1);
         self.took = Some(Duration::ZERO);
         self.finished = Some(Ok(0));
-        self.status = "Sesión abierta. Marca lo que quieras recuperar".into();
+        self.status = tr!(
+            "Sesión abierta. Marca lo que quieras recuperar",
+            "Session opened. Tick what you want to recover"
+        )
+        .into();
         self.screen = Screen::Scan;
     }
 
@@ -256,15 +333,18 @@ impl App {
     }
 
     /// Clonar a una imagen, con la misma pantalla del pingüino.
-    fn copy(&mut self, ctx: &egui::Context, dest: PathBuf, used_only: bool) {
+    fn copy(&mut self, ctx: &egui::Context, dest: PathBuf, mode: CopyMode) {
         let Some((source, _)) = self.source.clone() else {
             return;
         };
+        blueless_core::resume();
+        let [number, operator, notes] = &self.case;
+        let case = format!("{number} / {operator} / {notes}");
         let (send, receive) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result =
-                session::make_image(&source, &dest, used_only, &mut |phase, done, total| {
+                session::make_image(&source, &dest, mode, &case, &mut |phase, done, total| {
                     let _ = send.send(Message::Engine(Event::Progress {
                         label: phase.into(),
                         done,
@@ -272,7 +352,7 @@ impl App {
                     }));
                     ctx.request_repaint();
                 });
-            let _ = send.send(Message::Copied(result.map_err(|e| e.to_string())));
+            let _ = send.send(Message::Copied(result.map_err(explain)));
             ctx.request_repaint();
         });
         self.follow(receive);
@@ -282,7 +362,7 @@ impl App {
     fn follow(&mut self, engine: Receiver<Message>) {
         self.engine = Some(engine);
         self.screen = Screen::Scan;
-        self.status = "Empezando…".into();
+        self.status = tr!("Empezando…", "Starting…").into();
         (self.done, self.total) = (0, 0);
         (self.started, self.phase) = (Instant::now(), Instant::now());
         self.took = None;
@@ -325,9 +405,13 @@ impl App {
                 }
                 Message::Copied(result) => {
                     self.status = match &result {
-                        Ok((lost, hash)) => {
-                            format!("Imagen creada. Ilegible: {lost} bytes. SHA-256: {hash}")
-                        }
+                        Ok(c) => trf!(
+                            "Imagen creada. Ilegible: {} bytes.\nSHA-256: {}\nAuditoría: {}",
+                            "Image created. Unreadable: {} bytes.\nSHA-256: {}\nAudit: {}",
+                            c.lost,
+                            c.sha256,
+                            c.audit
+                        ),
                         Err(e) => e.clone(),
                     };
                     self.penguin.set(match result {
@@ -339,16 +423,27 @@ impl App {
                 }
                 Message::Finished(result) => {
                     self.status = match &result {
-                        Ok(0) if self.restoring => {
-                            "Recuperado. El detalle está en blueless-reporte.csv".into()
-                        }
+                        Ok(0) if self.restoring => tr!(
+                            "Recuperado. El detalle está en blueless-reporte.csv",
+                            "Recovered. Details are in blueless-reporte.csv"
+                        )
+                        .into(),
                         Ok(n) if self.restoring => {
-                            format!("Recuperado, con {n} elementos con problemas")
+                            trf!(
+                                "Recuperado, con {n} elementos con problemas",
+                                "Recovered, with {n} items with problems"
+                            )
                         }
-                        Ok(_) if !self.carve => {
-                            "Listo. ¿Falta algo? Repite con la búsqueda profunda".into()
-                        }
-                        Ok(_) => "Búsqueda terminada. Marca lo que quieras recuperar".into(),
+                        Ok(_) if !self.carve => tr!(
+                            "Listo. ¿Falta algo? Repite con la búsqueda profunda",
+                            "Done. Something missing? Repeat with the deep search"
+                        )
+                        .into(),
+                        Ok(_) => tr!(
+                            "Búsqueda terminada. Marca lo que quieras recuperar",
+                            "Search finished. Tick what you want to recover"
+                        )
+                        .into(),
                         Err(e) => e.clone(),
                     };
                     self.took = Some(self.started.elapsed());
@@ -372,17 +467,74 @@ impl App {
         }
     }
 
+    /// Pregunta algo lento sin congelar la ventana.
+    fn ask(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Vec<String> + Send + 'static) {
+        let (send, receive) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+            ctx.request_repaint();
+        });
+        self.answer.clear();
+        self.asking = Some(receive);
+    }
+
+    fn answer_lines(&mut self, ui: &mut egui::Ui) {
+        if let Some(receive) = &self.asking {
+            match receive.try_recv() {
+                Ok(lines) => (self.answer, self.asking) = (lines, None),
+                Err(_) => {
+                    ui.spinner();
+                }
+            }
+        }
+        for line in &self.answer {
+            ui.label(line);
+        }
+    }
+
     fn source_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading("¿Dónde estaban los archivos?");
-        ui.label(
-            RichText::new(
-                "Blueless solo lee el origen. Para leer una unidad, ábrelo como administrador",
-            )
-            .color(SOFT),
-        );
+        ui.horizontal(|ui| {
+            for (task, name, _) in tasks() {
+                let tile = egui::Button::selectable(self.task == task, name)
+                    .frame_when_inactive(true)
+                    .min_size([144.0, 40.0].into());
+                if ui.add(tile).clicked() {
+                    self.task = task;
+                }
+            }
+        });
+        let (title, help) = match self.task {
+            Task::Recover => (
+                tr!("¿Dónde estaban los archivos?", "Where were the files?"),
+                tr!(
+                    "Blueless solo lee el origen. Para leer una unidad, ábrelo como administrador",
+                    "Blueless only reads the source. To read a drive, run it as administrator"
+                ),
+            ),
+            Task::Clone => (
+                tr!("¿Qué quieres copiar?", "What do you want to copy?"),
+                tr!(
+                    "Copia a un archivo de imagen. El origen solo se lee",
+                    "Copies to an image file. The source is only read"
+                ),
+            ),
+            Task::Wipe => (
+                tr!("¿Qué quieres borrar?", "What do you want to erase?"),
+                tr!(
+                    "Destruye datos. Necesita abrirse como administrador",
+                    "Destroys data. It must run as administrator"
+                ),
+            ),
+        };
+        ui.heading(title);
+        ui.label(RichText::new(help).color(SOFT));
         self.mascot(ui);
         for warning in &self.warnings {
             ui.colored_label(AMBER, format!("⚠ {warning}"));
+        }
+        if self.task == Task::Clone {
+            self.answer_lines(ui);
         }
         let mut chosen = None;
         egui::ScrollArea::vertical()
@@ -394,48 +546,143 @@ impl App {
                     }
                 }
                 if self.sources.is_empty() {
-                    ui.label("No se pudieron listar los discos. Puedes abrir una imagen");
+                    ui.label(tr!(
+                        "No se pudieron listar los discos. Puedes abrir una imagen",
+                        "The disks could not be listed. You can open an image"
+                    ));
                 }
             });
         ui.horizontal(|ui| {
-            if ui.button("Abrir imagen de disco…").clicked()
+            if self.task != Task::Wipe
+                && ui
+                    .button(tr!("Abrir imagen de disco…", "Open disk image…"))
+                    .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Imagen", &["img", "dd", "raw", "bin"])
-                    .add_filter("Cualquier archivo", &["*"])
+                    .add_filter(tr!("Imagen", "Image"), &["img", "dd", "raw", "bin"])
+                    .add_filter(tr!("Cualquier archivo", "Any file"), &["*"])
                     .pick_file()
             {
                 let label = path.display().to_string();
                 chosen = Some((path, label));
             }
-            if ui.button("Abrir sesión guardada…").clicked() {
+            if self.task == Task::Recover
+                && ui
+                    .button(tr!(
+                        "Varios discos (RAID o LVM)…",
+                        "Several disks (RAID or LVM)…"
+                    ))
+                    .clicked()
+                && let Some(images) = rfd::FileDialog::new().pick_files()
+            {
+                let names: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
+                let source = format!("conjunto:{}", names.join(","));
+                chosen = Some((PathBuf::from(&source), source));
+            }
+            if self.task == Task::Recover
+                && ui
+                    .button(tr!("Abrir sesión guardada…", "Open saved session…"))
+                    .clicked()
+            {
                 self.open_session(ui.ctx());
             }
-            if ui.button("Actualizar lista").clicked() {
+            if self.task == Task::Clone
+                && ui
+                    .button(tr!("Comprobar una imagen…", "Check an image…"))
+                    .clicked()
+                && let Some(image) = rfd::FileDialog::new().pick_file()
+            {
+                self.ask(ui.ctx(), move || {
+                    vec![match session::verify_image(&image) {
+                        Ok(hash) => {
+                            trf!("✔ Coincide. SHA-256: {hash}", "✔ Match. SHA-256: {hash}")
+                        }
+                        Err(e) => format!("✖ {e}"),
+                    }]
+                });
+            }
+            if ui.button(tr!("Actualizar lista", "Refresh list")).clicked() {
                 self.sources = session::sources();
             }
-            if ui.button("Reabrir como administrador").clicked() {
+            if ui
+                .button(tr!("Reabrir como administrador", "Reopen as administrator"))
+                .clicked()
+            {
                 elevate(ui.ctx());
             }
         });
         if chosen.is_some() {
             self.source = chosen;
+            // El de la búsqueda anterior ya no se está mirando.
+            self.hold = Default::default();
             self.dest = None;
+            self.wipe = wipe::Wipe::default();
+            self.onto = None;
             self.screen = Screen::Goal;
+            self.answer.clear();
+            self.asking = None;
+            if let (Task::Recover, Some((path, _))) = (self.task, self.source.clone()) {
+                self.ask(ui.ctx(), move || {
+                    session::diagnosis(&path).unwrap_or_else(|e| vec![explain(e)])
+                });
+            }
         }
     }
 
     fn goal_screen(&mut self, ui: &mut egui::Ui) {
-        let Some((_, label)) = self.source.clone() else {
+        let Some((path, label)) = self.source.clone() else {
             self.screen = Screen::Source;
             return;
         };
-        ui.heading("¿Qué quieres recuperar?");
+        match self.task {
+            Task::Recover => {}
+            Task::Clone => return self.clone_screen(ui, &path.to_string_lossy(), &label),
+            Task::Wipe => {
+                self.wipe.ui(ui, &path.to_string_lossy(), &label);
+                ui.add_space(8.0);
+                let back =
+                    ui.add_enabled(!self.wipe.busy(), egui::Button::new(tr!("Volver", "Back")));
+                if back.clicked() {
+                    // Lo borrado cambia la lista.
+                    self.sources = session::sources();
+                    self.wipe = wipe::Wipe::default();
+                    self.screen = Screen::Source;
+                }
+                return;
+            }
+        }
+        ui.heading(tr!(
+            "¿Qué quieres recuperar?",
+            "What do you want to recover?"
+        ));
         ui.label(RichText::new(label).color(SOFT));
+        self.answer_lines(ui);
+        // Si el diagnóstico vio cifrado LUKS, se puede abrir aquí mismo.
+        let locked = self.answer.iter().any(|l| l.contains("LUKS"));
+        if locked {
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut self.passphrase)
+                    .password(true)
+                    .hint_text(tr!("Contraseña del cifrado", "Encryption passphrase"));
+                ui.add(field);
+                let open = egui::Button::new(tr!("Abrir cifrado", "Unlock"));
+                if ui.add_enabled(!self.passphrase.is_empty(), open).clicked() {
+                    luks::set_passphrase(&std::mem::take(&mut self.passphrase));
+                    // Al reintentar, el origen ya lleva el prefijo.
+                    let shown = path.display().to_string();
+                    let inner = format!("luks:{}", shown.trim_start_matches("luks:"));
+                    let opened = PathBuf::from(&inner);
+                    self.source = Some((opened.clone(), inner));
+                    self.ask(ui.ctx(), move || {
+                        session::diagnosis(&opened).unwrap_or_else(|e| vec![explain(e)])
+                    });
+                }
+            });
+        }
         ui.add_space(8.0);
         theme::panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                for (i, (name, _)) in KINDS.iter().enumerate() {
+                for (i, (name, _)) in kinds().iter().enumerate() {
                     let tile = egui::Button::selectable(self.kind == i, *name)
                         .frame_when_inactive(true)
                         .min_size([112.0, 48.0].into());
@@ -446,44 +693,166 @@ impl App {
             });
             ui.checkbox(
                 &mut self.carve,
-                "Búsqueda profunda: también formateos y archivos sin nombre (puede tardar horas)",
+                tr!("Búsqueda profunda: también formateos y archivos sin nombre (puede tardar horas)", "Deep search: also formatted disks and nameless files (may take hours)"),
             );
         });
         ui.label(
-            RichText::new(
+            RichText::new(tr!(
                 "Antes de empezar, ¿miraste la papelera, la nube y las versiones anteriores?",
-            )
+                "Before you start, did you check the recycle bin, the cloud and previous versions?"
+            ))
             .color(SOFT),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.add(theme::primary("Buscar")).clicked() {
+            if ui.add(theme::primary(tr!("Buscar", "Search"))).clicked() {
                 self.start(ui.ctx());
             }
-            if ui.button("Volver").clicked() {
+            // Solo las unidades de Windows tienen instantáneas.
+            let drive = path.to_string_lossy();
+            let drive = drive.strip_prefix(r"\\.\").filter(|d| d.ends_with(':'));
+            if let Some(drive) = drive {
+                let button = egui::Button::new(tr!("Versiones anteriores…", "Previous versions…"));
+                if ui.add_enabled(self.asking.is_none(), button).clicked()
+                    && let Some(dest) = rfd::FileDialog::new().pick_folder()
+                {
+                    let drive = drive.to_string();
+                    self.ask(ui.ctx(), move || {
+                        match shadow::recover(&drive, &dest, &mut |_| {}) {
+                            Ok((copied, failed)) => vec![trf!(
+                                "Recuperados {copied} archivos de las instantáneas; {failed} no se pudieron leer.",
+                                "Recovered {copied} files from snapshots; {failed} could not be read."
+                            )],
+                            Err(e) => vec![e.to_string()],
+                        }
+                    });
+                }
+            }
+            if ui.button(tr!("Volver", "Back")).clicked() {
                 self.screen = Screen::Source;
             }
         });
-        self.clone_section(ui);
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(tr!(
+                "¿El disco falla? Cópialo primero con «Clonar» y busca en la copia",
+                "Is the disk failing? Copy it first with «Clone» and search the copy"
+            ))
+            .color(SOFT),
+        );
     }
 
-    fn clone_section(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
-        egui::CollapsingHeader::new("¿El disco falla o prefieres trabajar sobre una copia?").show(
-            ui,
-            |ui| {
-                ui.checkbox(
-                    &mut self.used_only,
-                    "Solo datos en uso (ocupa menos, pero NO copia lo borrado ni lo formateado)",
-                );
-                if ui.button("Copiar a una imagen…").clicked()
-                    && let Some(dest) = rfd::FileDialog::new()
-                        .set_file_name("disco.img")
-                        .save_file()
-                {
-                    self.copy(ui.ctx(), dest, self.used_only);
+    fn clone_screen(&mut self, ui: &mut egui::Ui, path: &str, label: &str) {
+        ui.heading(tr!("¿Cómo quieres la copia?", "What kind of copy?"));
+        ui.label(RichText::new(label).color(SOFT));
+        ui.add_space(8.0);
+        let busy = self.wipe.busy();
+        theme::panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_enabled_ui(!busy, |ui| {
+                for (mode, text) in [
+                    (
+                        CopyMode::Full,
+                        tr!(
+                            "Forense: todos los sectores, también lo borrado",
+                            "Forensic: every sector, deleted data too"
+                        ),
+                    ),
+                    (
+                        CopyMode::Compact,
+                        tr!(
+                            "Compacta: igual de completa, sin ocupar sitio con las zonas a ceros",
+                            "Compact: just as complete, zero areas take no space"
+                        ),
+                    ),
+                    (
+                        CopyMode::UsedOnly,
+                        tr!(
+                            "Solo datos en uso: NO copia lo borrado ni lo formateado",
+                            "Data in use only: does NOT copy deleted or formatted data"
+                        ),
+                    ),
+                ] {
+                    ui.radio_value(&mut self.mode, mode, text);
                 }
-            },
+            });
+            ui.label(
+                RichText::new(tr!(
+                    "Junto a la imagen quedan el mapa, el SHA-256 y el registro de auditoría",
+                    "The map, the SHA-256 and the audit log are kept next to the image"
+                ))
+                .color(SOFT),
+            );
+            ui.collapsing(
+                tr!(
+                    "Datos del caso (opcional, quedan en la auditoría)",
+                    "Case details (optional, kept in the audit log)"
+                ),
+                |ui| {
+                    let hints = [
+                        tr!("Número de caso", "Case number"),
+                        tr!("Operador", "Operator"),
+                        tr!("Notas: serie, custodia…", "Notes: serial, custody…"),
+                    ];
+                    for (value, hint) in self.case.iter_mut().zip(hints) {
+                        ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+                    }
+                },
+            );
+        });
+        ui.add_space(8.0);
+        for warning in &self.warnings {
+            ui.colored_label(AMBER, format!("⚠ {warning}"));
+        }
+        ui.horizontal(|ui| {
+            let button = theme::primary(tr!("Copiar a una imagen…", "Copy to an image…"));
+            if ui.add_enabled(!busy, button).clicked()
+                && let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name("disco.img")
+                    .save_file()
+            {
+                self.copy(ui.ctx(), dest, self.mode);
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new(tr!("Volver", "Back")))
+                .clicked()
+            {
+                self.sources = session::sources();
+                self.wipe = wipe::Wipe::default();
+                self.screen = Screen::Source;
+            }
+        });
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new(tr!(
+                "O de disco a disco (el destino se sobrescribe entero)",
+                "Or disk to disk (the target is overwritten completely)"
+            ))
+            .font(theme::semi(16.0)),
+        );
+        ui.add_enabled_ui(!busy, |ui| {
+            let chosen = self.onto.as_ref().map_or(
+                tr!("Elige el disco de destino", "Choose the target disk"),
+                |d| &d.1,
+            );
+            egui::ComboBox::from_id_salt("destino")
+                .width(400.0)
+                .selected_text(chosen)
+                .show_ui(ui, |ui| {
+                    for disk in &self.sources {
+                        if disk.1.starts_with("Disco ") && disk.0 != path {
+                            ui.selectable_value(&mut self.onto, Some(disk.clone()), &disk.1);
+                        }
+                    }
+                });
+        });
+        let onto = self.onto.as_ref().filter(|d| d.0 != path);
+        let order = onto.map(|d| wipe::clone_order(path, &d.0));
+        self.wipe.run(
+            ui,
+            order,
+            tr!("Revisar y clonar…", "Review and clone…"),
+            tr!("Sobrescribir el destino", "Overwrite the target"),
         );
     }
 
@@ -501,16 +870,30 @@ impl App {
                     .desired_height(8.0)
                     .fill(BLUE),
             );
-            ui.label(format!(
+            ui.label(trf!(
                 "{}  ·  {} de {}  ·  {}",
+                "{}  ·  {} of {}  ·  {}",
                 self.status,
                 bytes(self.done),
                 bytes(self.total),
                 clock(self.took.unwrap_or_else(|| self.started.elapsed()))
             ));
-            ui.checkbox(&mut self.still, "Reducir movimiento");
+            ui.checkbox(&mut self.still, tr!("Reducir movimiento", "Reduce motion"));
         });
-        if self.finished.is_some() && ui.add(theme::primary("Empezar otra vez")).clicked() {
+        if self.finished.is_none() {
+            if ui
+                .button(tr!(
+                    "⏹ Detener (se puede continuar después)",
+                    "⏹ Stop (you can resume later)"
+                ))
+                .clicked()
+            {
+                blueless_core::stop();
+            }
+        } else if ui
+            .add(theme::primary(tr!("Empezar otra vez", "Start again")))
+            .clicked()
+        {
             self.restart();
         }
     }
@@ -556,18 +939,20 @@ impl App {
                             (self.total - self.done) as f64 / speed,
                         ))
                     } else {
-                        "calculando".into()
+                        tr!("calculando", "calculating").into()
                     };
-                    ui.label(format!(
+                    ui.label(trf!(
                         "{} de {}  ·  {}/s  ·  quedan {left} en este paso",
+                        "{} of {}  ·  {}/s  ·  {left} left in this step",
                         bytes(self.done),
                         bytes(self.total),
                         bytes(speed as u64),
                     ));
                 }
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(trf!(
                         "Encontrados {} archivos ({})  ·  tiempo {}",
+                        "Found {} files ({})  ·  time {}",
                         self.results.len(),
                         bytes(self.results.total_bytes),
                         clock(self.took.unwrap_or_else(|| self.started.elapsed()))
@@ -579,19 +964,38 @@ impl App {
                 }
                 // En su propia fila: a la derecha del texto lo tapaban.
                 ui.horizontal(|ui| {
-                    let text = format!("Recuperar {count} ({})", bytes(size));
+                    let encrypted = self
+                        .source
+                        .as_ref()
+                        .is_some_and(|(path, _)| path.to_string_lossy().starts_with("luks:"));
+                    if encrypted {
+                        // Solo hace falta si la sesión se abrió sin haber descifrado antes.
+                        let field = egui::TextEdit::singleline(&mut self.passphrase)
+                            .password(true)
+                            .desired_width(160.0)
+                            .hint_text(tr!("Contraseña del cifrado", "Encryption passphrase"));
+                        ui.add(field);
+                    }
+                    let text = trf!(
+                        "Recuperar {count} ({})",
+                        "Recover {count} ({})",
+                        bytes(size)
+                    );
                     if ui
                         .add_enabled(!running && count > 0, theme::primary(&text))
-                        .on_disabled_hover_text("Marca archivos y espera o detén la búsqueda")
+                        .on_disabled_hover_text(tr!(
+                            "Marca archivos y espera o detén la búsqueda",
+                            "Tick files and wait for or stop the search"
+                        ))
                         .clicked()
                     {
                         self.restore(ui.ctx());
                     }
                     if running {
                         let label = if self.paused {
-                            "▶ Seguir"
+                            tr!("▶ Seguir", "▶ Resume")
                         } else {
-                            "⏸ Pausar"
+                            tr!("⏸ Pausar", "⏸ Pause")
                         };
                         if ui.button(label).clicked() {
                             self.paused = !self.paused;
@@ -599,29 +1003,37 @@ impl App {
                             self.penguin
                                 .set(if self.paused { Mood::Sleep } else { Mood::Walk });
                         }
-                        if ui.button("⏹ Detener").clicked() {
+                        if ui.button(tr!("⏹ Detener", "⏹ Stop")).clicked() {
                             blueless_core::stop();
                             self.paused = false;
                             self.penguin.set(Mood::Walk);
                         }
                     } else {
                         if let Some(dest) = &self.dest
-                            && ui.button("Abrir la carpeta").clicked()
+                            && ui
+                                .button(tr!("Abrir la carpeta", "Open the folder"))
+                                .clicked()
                         {
                             let _ = std::process::Command::new(OPENER).arg(dest).spawn();
                         }
-                        if ui.button("Empezar otra vez").clicked() {
+                        if ui.button(tr!("Empezar otra vez", "Start again")).clicked() {
                             self.restart();
                         }
                     }
                     if ui
-                        .add_enabled(self.results.len() > 0, egui::Button::new("Guardar sesión…"))
-                        .on_hover_text("Para recuperar otro día sin volver a escanear")
+                        .add_enabled(
+                            self.results.len() > 0,
+                            egui::Button::new(tr!("Guardar sesión…", "Save session…")),
+                        )
+                        .on_hover_text(tr!(
+                            "Para recuperar otro día sin volver a escanear",
+                            "To recover another day without scanning again"
+                        ))
                         .clicked()
                     {
                         self.save_session();
                     }
-                    ui.checkbox(&mut self.still, "Reducir movimiento");
+                    ui.checkbox(&mut self.still, tr!("Reducir movimiento", "Reduce motion"));
                 });
             });
         });
@@ -648,11 +1060,12 @@ impl App {
                     Screen::Scan => 2,
                 };
                 // De derecha a izquierda: se añaden al revés.
-                for (i, name) in ["Origen", "Objetivo", "Resultados"]
-                    .iter()
-                    .enumerate()
-                    .rev()
-                {
+                let steps = tasks()
+                    .into_iter()
+                    .find(|t| t.0 == self.task)
+                    .map(|t| t.2)
+                    .unwrap_or_default();
+                for (i, name) in steps.iter().enumerate().rev() {
                     let text = RichText::new(format!("{}  {name}", i + 1));
                     ui.label(if i == now {
                         text.font(theme::semi(14.0)).color(BLUE)
@@ -663,6 +1076,12 @@ impl App {
                 }
                 ui.add_space(16.0);
                 self.sponsor.button(ui);
+                // Solo en el primer paso: lo ya encontrado no cambia de idioma.
+                let other = tr!("English", "Español");
+                if self.screen == Screen::Source && ui.button(other).clicked() {
+                    lang::set_english(!lang::english());
+                    self.sources = session::sources();
+                }
             });
         });
         self.sponsor.window(ui.ctx());
@@ -673,12 +1092,16 @@ impl App {
 
 fn explain(e: std::io::Error) -> String {
     match e.kind() {
-        std::io::ErrorKind::PermissionDenied if cfg!(windows) => {
-            "Sin permiso: cierra Blueless y ábrelo con «Ejecutar como administrador»".into()
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            "Sin permiso: pulsa «Reabrir como administrador»".into()
-        }
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => tr!(
+            "Sin permiso: cierra Blueless y ábrelo con «Ejecutar como administrador»",
+            "No permission: close Blueless and open it with «Run as administrator»"
+        )
+        .into(),
+        std::io::ErrorKind::PermissionDenied => tr!(
+            "Sin permiso: pulsa «Reabrir como administrador»",
+            "No permission: press «Reopen as administrator»"
+        )
+        .into(),
         _ => e.to_string(),
     }
 }
@@ -707,6 +1130,7 @@ fn elevate(ctx: &egui::Context) {
             "XDG_RUNTIME_DIR",
             "XDG_CURRENT_DESKTOP",
             "HOME",
+            "BLUELESS_LANG",
         ];
         let vars = keep
             .iter()
@@ -739,6 +1163,18 @@ fn elevate(ctx: &egui::Context) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.receive();
+        // Cerrar a medias dejaría el borrado sin informe.
+        if self.wipe.busy() && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Teclado: Escape vuelve al paso anterior.
+        if self.screen == Screen::Goal
+            && !self.wipe.busy()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.screen = Screen::Source;
+        }
         if self.screen != Screen::Goal {
             let dt = ui.input(|i| i.stable_dt).min(0.05);
             self.penguin.advance(dt, self.running());
@@ -797,6 +1233,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    lang::detect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])

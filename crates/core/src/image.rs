@@ -1,9 +1,12 @@
 //! Copia a imagen de un disco que falla: primero todo lo sano, después lo dañado.
 
+use crate::tr;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::time::{Duration, Instant};
 
-use crate::{BlockSource, salvage};
+use crate::{BlockSource, halted, salvage};
 
 const CHUNK: u64 = 1 << 20;
 
@@ -13,57 +16,143 @@ pub type Range = (u64, u64, u8);
 /// Recibe la fase, por dónde va y lo que falta, para guardar el mapa.
 pub type Save<'a> = dyn FnMut(&str, u64, &[Range]) -> io::Result<()> + 'a;
 
+/// Lectura tan lenta que conviene saltar adelante y volver después.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// Los bloques a ceros no se escriben: el destino ya lo está y, si es disperso,
+/// no ocupan sitio. `zeroed` es falso cuando se escribe en un disco con restos.
+fn put<W: Write + Seek>(out: &mut W, at: u64, data: &[u8], zeroed: bool) -> io::Result<()> {
+    if zeroed && data.iter().all(|&b| b == 0) {
+        return Ok(());
+    }
+    out.seek(SeekFrom::Start(at))?;
+    out.write_all(data)
+}
+
 /// Copia los tramos `todo`, ordenados (todo el origen, o lo que falte según un
 /// mapa anterior). `save` recibe lo que aún no está leído, para guardar el mapa.
-/// Devuelve lo ilegible; en la imagen queda a ceros.
+/// Con `zeroed`, el destino ya lee ceros. Devuelve lo ilegible, que queda a ceros.
+/// Con `stop()` guarda el mapa y termina con `Interrupted`: se puede reanudar.
 pub fn copy<W: Write + Seek>(
     src: &mut dyn BlockSource,
     out: &mut W,
     todo: &[(u64, u64)],
+    zeroed: bool,
     save: &mut Save<'_>,
 ) -> io::Result<Vec<Range>> {
     let total = src.len();
     let mut buf = vec![0; CHUNK as usize];
-    let mut pending: Vec<Range> = Vec::new();
-    let mut chunks = 0u64;
-    // Pasada 1: bloques grandes; lo que falla se deja para el final.
-    for (i, &(from, len)) in todo.iter().enumerate() {
-        let stop = from.saturating_add(len).min(total);
-        let mut pos = from.min(total);
-        while pos < stop {
-            let n = CHUNK.min(stop - pos);
-            if src.read_at(pos, &mut buf[..n as usize]).is_ok() {
-                out.seek(SeekFrom::Start(pos))?;
-                out.write_all(&buf[..n as usize])?;
-            } else {
-                pending.push((pos, n, b'*'));
-            }
-            pos += n;
-            chunks += 1;
-            if chunks.is_multiple_of(256) {
-                out.flush()?;
-                let mut left = pending.clone();
-                left.extend((pos < stop).then(|| (pos, stop - pos, b'?')));
-                left.extend(todo[i + 1..].iter().map(|&(a, n)| (a, n, b'?')));
-                save("Copiando lo sano", pos, &left)?;
-            }
+    let mut queue: VecDeque<(u64, u64)> = todo
+        .iter()
+        .map(|&(from, len)| (from.min(total), from.saturating_add(len).min(total)))
+        .filter(|(from, stop)| from < stop)
+        .collect();
+    let (mut skipped, mut pending) = (Vec::<(u64, u64)>::new(), Vec::<Range>::new());
+    let left = |queue: &VecDeque<(u64, u64)>, skipped: &[(u64, u64)], failed: &[Range]| {
+        let untried = queue.iter().chain(skipped);
+        let mut all: Vec<Range> = untried.map(|&(a, b)| (a, b - a, b'?')).collect();
+        all.extend_from_slice(failed);
+        all.sort_unstable();
+        all
+    };
+    let (mut chunks, mut jump) = (0u64, CHUNK);
+    let largest = (total / 100).next_multiple_of(CHUNK).max(CHUNK);
+    // Pasada 1: hacia delante; ante un error o una zona lenta, salta.
+    while let Some((pos, stop)) = queue.pop_front() {
+        if halted() {
+            queue.push_front((pos, stop));
+            save(
+                tr!("Detenido", "Stopped"),
+                pos,
+                &left(&queue, &skipped, &pending),
+            )?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let n = CHUNK.min(stop - pos);
+        let data = &mut buf[..n as usize];
+        let started = Instant::now();
+        let read = src.read_at(pos, data);
+        let trouble = read.is_err() || started.elapsed() > SLOW;
+        match read {
+            Ok(()) => put(out, pos, data, zeroed)?,
+            Err(_) => pending.push((pos, n, b'*')),
+        }
+        let mut next = pos + n;
+        if trouble {
+            let to = stop.min(next + jump);
+            skipped.extend((to > next).then_some((next, to)));
+            next = to;
+            jump = (jump * 2).min(largest);
+        } else {
+            jump = CHUNK;
+        }
+        if next < stop {
+            queue.push_front((next, stop));
+        }
+        chunks += 1;
+        if chunks.is_multiple_of(256) {
+            out.flush()?;
+            save(
+                tr!("Copiando lo sano", "Copying healthy areas"),
+                pos,
+                &left(&queue, &skipped, &pending),
+            )?;
         }
     }
-    // Pasada 2: dentro de cada bloque fallido, hasta el sector.
+    // Pasada 2: lo saltado, de atrás hacia delante.
+    while let Some((from, stop)) = skipped.pop() {
+        if halted() {
+            skipped.push((from, stop));
+            save(
+                tr!("Detenido", "Stopped"),
+                stop,
+                &left(&queue, &skipped, &pending),
+            )?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let at = from.max(stop.saturating_sub(CHUNK));
+        let data = &mut buf[..(stop - at) as usize];
+        match src.read_at(at, data) {
+            Ok(()) => put(out, at, data, zeroed)?,
+            Err(_) => pending.push((at, stop - at, b'*')),
+        }
+        if at > from {
+            skipped.push((from, at));
+        }
+        chunks += 1;
+        if chunks.is_multiple_of(256) {
+            out.flush()?;
+            save(
+                tr!("Leyendo lo saltado", "Reading skipped areas"),
+                at,
+                &left(&queue, &skipped, &pending),
+            )?;
+        }
+    }
+    // Pasada 3: dentro de cada bloque fallido, hasta el sector.
+    pending.sort_unstable();
     let mut bad: Vec<Range> = Vec::new();
     for (i, &(at, n, _)) in pending.iter().enumerate() {
+        if halted() {
+            let rest = [&bad[..], &pending[i..]].concat();
+            save(tr!("Detenido", "Stopped"), at, &rest)?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let chunk = &mut buf[..n as usize];
         let mut lost = Vec::new();
         salvage(src, at, chunk, &mut lost);
-        out.seek(SeekFrom::Start(at))?;
-        out.write_all(chunk)?;
+        put(out, at, chunk, zeroed)?;
         out.flush()?;
         bad.extend(lost.into_iter().map(|(a, n)| (a, n, b'-')));
-        let left = [&bad[..], &pending[i + 1..]].concat();
-        save("Rescatando zonas dañadas", at + n, &left)?;
+        let rest = [&bad[..], &pending[i + 1..]].concat();
+        save(
+            tr!("Rescatando zonas dañadas", "Rescuing damaged areas"),
+            at + n,
+            &rest,
+        )?;
     }
     out.flush()?;
-    save("Terminado", total, &bad)?;
+    save(tr!("Terminado", "Finished"), total, &bad)?;
     Ok(bad)
 }
 
@@ -120,7 +209,7 @@ mod tests {
         let mut src = Damaged(vec![9; size], CHUNK + 4096);
         let mut out = io::Cursor::new(Vec::new());
         let all = [(0, size as u64)];
-        let bad = copy(&mut src, &mut out, &all, &mut |_, _, _| Ok(())).unwrap();
+        let bad = copy(&mut src, &mut out, &all, false, &mut |_, _, _| Ok(())).unwrap();
         assert_eq!(bad, [(CHUNK + 4096, 512, b'-')]);
         let out = out.into_inner();
         assert_eq!(out.len(), size);
@@ -131,7 +220,7 @@ mod tests {
         // Reanudar solo vuelve a leer lo pendiente.
         src.1 = u64::MAX - 512;
         let mut out = io::Cursor::new(out);
-        let bad = copy(&mut src, &mut out, &again, &mut |_, _, _| Ok(())).unwrap();
+        let bad = copy(&mut src, &mut out, &again, false, &mut |_, _, _| Ok(())).unwrap();
         assert!(bad.is_empty());
         assert!(out.into_inner().iter().all(|&b| b == 9));
     }

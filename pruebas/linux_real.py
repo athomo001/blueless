@@ -12,7 +12,7 @@ BIN = RAIZ / "target" / "debug"
 
 
 def sudo(*orden, entrada=None):
-    return subprocess.run(["sudo", *map(str, orden)], input=entrada, capture_output=True, text=True)
+    return subprocess.run(["sudo", "env", "BLUELESS_LANG=es", *map(str, orden)], input=entrada, capture_output=True, text=True)
 
 
 def bien(*orden, entrada=None):
@@ -65,9 +65,19 @@ def main():
                 bien("mkfs.ext4", "-q", "-F", disco)
                 bien(borrar, orden, disco, entrada=confirmar)
                 assert bien("blkid", "-o", "value", "-s", "TYPE", disco).strip() == "ext4"
+
+            # Clonado: el destino queda igual que el origen, sin restos de antes.
+            otra = trabajo / "otro.img"
+            otra.write_bytes(b"\xff" * (64 << 20))
+            otro = bien("losetup", "-f", "--show", otra).strip()
+            try:
+                bien(borrar, "clonar", disco, otro, entrada=f"DISCO {otro}\n")
+                assert otra.read_bytes() == imagen.read_bytes(), "el clon no es igual"
+            finally:
+                sudo("losetup", "-d", otro)
         finally:
             sudo("losetup", "-d", disco)
-    print("Linux: lista, destino seguro y borrado, correctos.")
+    print("Linux: lista, destino seguro, borrado y clonado, correctos.")
 
 
 if __name__ == "__main__":

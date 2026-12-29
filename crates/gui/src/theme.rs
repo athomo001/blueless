@@ -1,5 +1,6 @@
 //! Apariencia: hielo claro, el azul del logo y la letra del sistema.
 
+use blueless_core::tr;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -136,7 +137,7 @@ pub fn drive(ui: &mut egui::Ui, label: &str) -> bool {
         // «Unidad C: Sistema (NTFS, 475 GB)» → título y detalle.
         let (title, detail) = match label.rsplit_once(" (") {
             Some((title, detail)) => (title, detail.trim_end_matches(')')),
-            None => (label, "Imagen de disco"),
+            None => (label, tr!("Imagen de disco", "Disk image")),
         };
         let left = rect.left() + 72.0;
         let clip = painter.with_clip_rect(rect.shrink(8.0));

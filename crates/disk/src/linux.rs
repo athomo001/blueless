@@ -1,6 +1,7 @@
 //! Borrado en Linux: consulta con `lsblk`, escribe los ceros él mismo y formatea
 //! con las herramientas `mkfs`.
 
+use blueless_core::{tr, trf};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -40,22 +41,27 @@ fn property(column: &str, device: &str) -> String {
 }
 
 /// Ruta real de lo que se va a borrar y, tras preguntar, permiso para hacerlo.
-fn confirm(target: &str, whole_disk: bool, what: &str) -> io::Result<String> {
+pub fn confirm(target: &str, whole_disk: bool, what: &str) -> io::Result<String> {
     let real = Path::new(target).canonicalize()?;
     if !is_block(&real) {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr!(
             "indica un dispositivo, como /dev/sdb1 (míralo con lsblk)",
-        ));
+            "give a device, like /dev/sdb1 (check with lsblk)"
+        )));
     }
     let real = real.to_string_lossy().into_owned();
     let under = disks_under(&real);
     let [name] = &under[..] else {
-        return Err(io::Error::other("no se sabe en qué disco está"));
+        return Err(io::Error::other(tr!(
+            "no se sabe en qué disco está",
+            "it is not known which disk it is on"
+        )));
     };
     if whole_disk && *name != real {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr!(
             "«ceros» pide un disco entero, como /dev/sdb",
-        ));
+            "«ceros» needs a whole disk, like /dev/sdb"
+        )));
     }
     let disk = Disk {
         name: name.clone(),
@@ -65,11 +71,15 @@ fn confirm(target: &str, whole_disk: bool, what: &str) -> io::Result<String> {
         system: mounts(name).iter().any(|m| SYSTEM.contains(&m.as_str())),
     };
     if let Some(why) = refusal(&disk, running_from().as_deref()) {
-        return Err(io::Error::other(format!("prohibido: {why}")));
+        return Err(io::Error::other(trf!(
+            "prohibido: {why}",
+            "forbidden: {why}"
+        )));
     }
     if let Some(mounted) = mounts(&real).first() {
-        return Err(io::Error::other(format!(
-            "está montado en {mounted}: desmóntalo antes (umount)"
+        return Err(io::Error::other(trf!(
+            "está montado en {mounted}: desmóntalo antes (umount)",
+            "it is mounted on {mounted}: unmount it first (umount)"
         )));
     }
     let listing = lines("lsblk", &["-no", "NAME,FSTYPE,LABEL,SIZE", name]);
@@ -94,7 +104,8 @@ fn write_zeros(device: &str) -> io::Result<()> {
         let percent = at * 100 / len;
         if percent != shown {
             shown = percent;
-            eprint!("\rEscribiendo ceros: {percent}%   ");
+            let label = tr!("Escribiendo ceros", "Writing zeros");
+            eprint!("\r{label}: {percent}%   ");
         }
     }
     eprintln!();
@@ -125,12 +136,21 @@ pub fn format_volume(target: &str, secure: bool) -> io::Result<()> {
     let fs = property("FSTYPE", target);
     let whole_disk = property("TYPE", target) != "part";
     let (program, args) = mkfs(&fs, whole_disk).ok_or_else(|| {
-        io::Error::other("no hay un sistema de archivos que rehacer: usa «ceros» con el disco")
+        io::Error::other(tr!(
+            "no hay un sistema de archivos que rehacer: usa «ceros» con el disco",
+            "there is no file system to recreate: use «ceros» on the disk"
+        ))
     })?;
     let what = if secure {
-        format!("Se escribirán ceros en TODO {target} y quedará vacío.")
+        trf!(
+            "Se escribirán ceros en TODO {target} y quedará vacío.",
+            "Zeros will be written over ALL of {target} and it will be left empty."
+        )
     } else {
-        format!("Formato rápido de {target}. Los datos anteriores SE PUEDEN RECUPERAR.")
+        trf!(
+            "Formato rápido de {target}. Los datos anteriores SE PUEDEN RECUPERAR.",
+            "Quick format of {target}. The previous data CAN BE RECOVERED."
+        )
     };
     let real = confirm(target, false, &what)?;
     if secure {
@@ -144,7 +164,10 @@ pub fn zero(target: &str) -> io::Result<()> {
     let real = confirm(
         target,
         true,
-        "Se escribirán ceros en TODO el disco, incluidas las particiones. No hay vuelta atrás.",
+        tr!(
+            "Se escribirán ceros en TODO el disco, incluidas las particiones. No hay vuelta atrás.",
+            "Zeros will be written over the WHOLE disk, partitions included. There is no going back."
+        ),
     )?;
     write_zeros(&real)?;
     verify(&real)

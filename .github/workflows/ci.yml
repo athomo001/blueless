@@ -12,6 +12,10 @@ on:
         type: string
         required: false
 
+# Las pruebas buscan los mensajes en español.
+env:
+  BLUELESS_LANG: es
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -27,6 +31,10 @@ jobs:
       - run: python3 pruebas/fat_real.py
       - run: python3 pruebas/ext_real.py
       - run: python3 pruebas/linux_real.py
+      - run: sudo apt-get install -y xfsprogs btrfs-progs hfsprogs lvm2 mdadm cryptsetup
+        if: success() || failure()
+      - run: python3 pruebas/sistemas_linux.py
+        if: success() || failure()
 
   # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
   # arranquen también en distribuciones que no estén al día.
@@ -62,3 +70,54 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: cargo test --locked
+      - run: python pruebas/borrar_windows.py
+      - run: python pruebas/formato_windows.py
+        if: success() || failure()
+      - run: python pruebas/versiones_windows.py
+        if: success() || failure()
+
+  # RS-03: todo lo leído es hostil. Unos minutos por ejecución; la campaña de 24 h
+  # (CA-05) queda para antes de publicar.
+  fuzzing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked
+      - run: sudo apt-get update && sudo apt-get install -y dosfstools exfatprogs ntfs-3g hfsprogs
+      - name: Volúmenes pequeños de partida, para llegar dentro de los parsers
+        run: |
+          mkdir -p fuzz/corpus/origen
+          cd fuzz/corpus/origen
+          truncate -s 1M fat exfat ext4 hfs
+          truncate -s 1050K ntfs   # NTFS reserva un sector: con 1 MiB justo no cabe
+          mkfs.vfat fat
+          mkfs.exfat -b 4k -c 4k exfat
+          mkntfs -F -Q -s 512 -c 512 ntfs
+          mkfs.ext4 -q -F ext4
+          mkfs.hfsplus hfs
+      - run: cargo +nightly fuzz run origen -- -max_total_time=240 -max_len=1100000 -rss_limit_mb=4096
+      - run: cargo +nightly fuzz run contenido -- -max_total_time=120
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fallos-fuzzing
+          path: fuzz/artifacts/
+
+  # Mide, no juzga: que falle no bloquea la publicación.
+  nist:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      BLUELESS_LANG: es
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 pruebas/nist.py
+
+  macos:
+    runs-on: macos-latest
+    env:
+      BLUELESS_LANG: es
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 pruebas/apfs_macos.py

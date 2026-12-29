@@ -43,13 +43,13 @@ jobs:
         if: success() || failure()
       - run: sudo apt-get install -y ffmpeg
         if: success() || failure()
-      # Nueva: mide y avisa sin bloquear hasta que haya pasado una vez.
       - run: python3 pruebas/reparar_video.py
         if: success() || failure()
-        continue-on-error: true
       - run: sudo apt-get install -y ntfs-3g
         if: success() || failure()
       - run: python3 pruebas/arranque.py
+        if: success() || failure()
+      - run: python3 pruebas/unidad.py
         if: success() || failure()
 
   # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
@@ -92,6 +92,9 @@ jobs:
       - run: python pruebas/versiones_windows.py
         if: success() || failure()
       - run: python pruebas/catalogo_windows.py
+        if: success() || failure()
+        continue-on-error: true
+      - run: python pruebas/refs_windows.py
         if: success() || failure()
         continue-on-error: true
 

@@ -5,7 +5,9 @@ Solo en la integración continua (Windows).
 import os, subprocess, sys, tempfile
 from pathlib import Path
 
-from formato_windows import BLUELESS, LETRA, RAIZ, diskpart, powershell
+from formato_windows import BLUELESS, RAIZ, diskpart, powershell
+
+LETRA = "U"  # S y T las acaban de usar las otras pruebas.
 
 
 def main():
@@ -17,6 +19,7 @@ def main():
         diskpart(f'create vdisk file="{disco}" maximum=256 type=expandable', "attach vdisk",
                  "create partition primary", "format fs=NTFS quick", f"assign letter={LETRA}")
         try:
+            assert powershell(f"(Get-Volume -DriveLetter {LETRA}).FileSystem") == "NTFS"
             powershell(f"fsutil usn createjournal m=8388608 a=1048576 {LETRA}:")
             carpeta = Path(f"{LETRA}:/Fotos")
             carpeta.mkdir()

@@ -26,7 +26,7 @@ const USAGE_LINUX: &str = "Uso (con sudo; mira los nombres con lsblk):
   blueless-disk seguro /dev/sdb1    escribe ceros en toda la partición y la formatea
   blueless-disk ceros  /dev/sdb     escribe ceros en todo el disco, tablas incluidas
   blueless-disk clonar /dev/sdb /dev/sdc   copia un disco encima de otro
-  blueless-disk arranque /dev/sdb1 diario  repone el arranque dañado desde su copia
+  blueless-disk arranque /dev/sdb1 diario  repone desde su copia el arranque o la GPT
   blueless-disk deshacer /dev/sdb1 diario  lo deja como estaba
 En SSD, pendrives y tarjetas, sobrescribir no garantiza el borrado: el controlador
 guarda bloques que el sistema no alcanza.";
@@ -46,7 +46,7 @@ const USAGE_LINUX_EN: &str = "Usage (with sudo; see the names with lsblk):
   blueless-disk seguro /dev/sdb1    writes zeros over the whole partition and formats it
   blueless-disk ceros  /dev/sdb     writes zeros over the whole disk, tables included
   blueless-disk clonar /dev/sdb /dev/sdc   copies a disk over another
-  blueless-disk arranque /dev/sdb1 journal  restores a damaged boot sector from its copy
+  blueless-disk arranque /dev/sdb1 journal  restores a boot sector or GPT from its copy
   blueless-disk deshacer /dev/sdb1 journal  puts it back as it was
 On SSDs, flash drives and cards, overwriting does not guarantee erasure: the
 controller keeps blocks the system cannot reach.";

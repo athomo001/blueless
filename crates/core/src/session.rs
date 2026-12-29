@@ -109,7 +109,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Un nombre leído del disco no puede salir de la carpeta ni usar nombres reservados.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let mut s: String = name
         .chars()
         .map(|c| {
@@ -1089,7 +1089,10 @@ fn why_unsupported(fs: FsKind) -> Option<&'static str> {
             "miembro de un RAID de Linux que no es espejo: todavía no se sabe ensamblar",
             "member of a non-mirror Linux RAID: assembling is not supported yet"
         ),
-        FsKind::Refs => tr!("ReFS: todavía no soportado", "ReFS: not supported yet"),
+        FsKind::Refs => tr!(
+            "ReFS: todavía no se recupera; «blueless catalogo» lista sus nombres y Windows trae «refsutil salvage»",
+            "ReFS: no recovery yet; «blueless catalogo» lists its names and Windows ships «refsutil salvage»"
+        ),
         _ => return None,
     })
 }

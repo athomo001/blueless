@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use blueless_core::lang;
 use blueless_core::session::{self, CopyMode, Event, Item, Options};
 use blueless_core::validate::{self, Verdict};
-use blueless_core::{ImageFile, diagnose, image, luks, mp4fix, shadow, usn};
+use blueless_core::{FsKind, ImageFile, diagnose, drive, image, luks, mp4fix, refs, shadow, usn};
 
 const USAGE: &str = r#"Uso:
   blueless list                              (unidades y discos)
@@ -23,7 +23,8 @@ const USAGE: &str = r#"Uso:
   blueless show     <sesion> [texto] [--state probable,dudoso] [--json]
   blueless restore  <sesion> <carpeta> [texto] [--state ...]  (lo recupera sin volver a buscar)
   blueless versiones E: <carpeta>            (Windows: desde las instantáneas; administrador)
-  blueless catalogo <origen>                 (NTFS: qué se borró y cuándo, según su diario)
+  blueless unidad   <sesion> [puerto]        (verlo como unidad de solo lectura, sin recuperar aún)
+  blueless catalogo <origen>                 (NTFS: qué se borró y cuándo; ReFS: nombres que hubo)
   blueless reparar  <roto.mp4> <sano.mp4> <nuevo.mp4>  (vídeo cortado; el sano, de la misma cámara)
   blueless check    <archivo>                (¿está íntegro o mezclado?)
 El origen es una imagen (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), una unidad o un disco: en Windows \\.\E: o
@@ -47,7 +48,8 @@ const USAGE_EN: &str = r#"Usage:
   blueless show     <session> [text] [--state probable,doubtful] [--json]
   blueless restore  <session> <folder> [text] [--state ...]  (recovers without searching again)
   blueless versiones E: <folder>             (Windows: from snapshots; administrator)
-  blueless catalogo <source>                 (NTFS: what was deleted and when, from its journal)
+  blueless unidad   <session> [port]         (browse it as a read-only drive before recovering)
+  blueless catalogo <source>                 (NTFS: what was deleted and when; ReFS: names it had)
   blueless reparar  <broken.mp4> <good.mp4> <new.mp4>  (cut video; the good one, same camera)
   blueless check    <file>                   (is it intact or mixed?)
 The source is an image (.img/.dd/.E01/.vhd/.vhdx/.vmdk/.qcow2/.vdi), a drive or a disk: on Windows \\.\E: or
@@ -147,6 +149,10 @@ fn main() -> ExitCode {
         [Some("show"), _, Some(text)] => show_session(path(1), text, &states, json),
         [Some("restore"), _, _] => restore(path(1), path(2), "", &states),
         [Some("restore"), _, _, Some(text)] => restore(path(1), path(2), text, &states),
+        [Some("unidad"), _] => serve(path(1), 0, &states),
+        [Some("unidad"), _, Some(port)] if port.parse::<u16>().is_ok() => {
+            serve(path(1), port.parse().unwrap_or(0), &states)
+        }
         [Some("versiones"), Some(drive), _] => {
             shadow::recover(drive, path(2), &mut |line| say!("{line}")).map(|(copied, failed)| {
                 say!("{}", trf!("{copied} archivos", "{copied} files"));
@@ -281,9 +287,26 @@ fn date(seconds: u64) -> String {
 }
 
 fn show_catalog(source: &Path) -> io::Result<usize> {
-    let found = usn::catalog(source, &mut |done, total| {
-        eprint!("\r{}%   ", done * 100 / total.max(1));
-    })?;
+    let mut progress = |done: u64, total: u64| eprint!("\r{}%   ", done * 100 / total.max(1));
+    let layout = diagnose(&mut ImageFile::open(source)?)?;
+    if layout.volumes.iter().any(|v| v.fs == FsKind::Refs) {
+        let found = refs::names(source, &mut progress)?;
+        eprintln!();
+        for entry in &found {
+            let mark = if entry.folder { "/" } else { "" };
+            say!("{}{mark}", printable(&entry.name));
+        }
+        let count = found.len();
+        say!(
+            "{}",
+            trf!(
+                "{count} nombres, de ahora y de antes; sin ruta ni fecha",
+                "{count} names, current and old; without path or date"
+            )
+        );
+        return Ok(0);
+    }
+    let found = usn::catalog(source, &mut progress)?;
     eprintln!();
     for gone in &found {
         say!("{}  {}", date(gone.when), printable(&gone.path));
@@ -388,6 +411,32 @@ fn restore(file: &Path, dest: &Path, text: &str, states: &str) -> io::Result<usi
         Event::Warning(text) => eprintln!("{}: {text}", tr!("AVISO", "WARNING")),
         Event::Progress { .. } => {}
     })
+}
+
+fn serve(file: &Path, port: u16, states: &str) -> io::Result<usize> {
+    let (source, items) = session_items(file, "", states)?;
+    if source.to_string_lossy().starts_with("luks:") {
+        ask_passphrase();
+    }
+    let mut drive = drive::Drive::new(&source, items)?;
+    // Solo este equipo: los hallazgos no salen a la red.
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+    let url = format!("http://{}{}", listener.local_addr()?, drive.path());
+    say!("{url}");
+    let how = if cfg!(windows) {
+        format!("net use * {url}")
+    } else {
+        format!("sudo mount -t davfs {url} /mnt")
+    };
+    eprintln!(
+        "{}",
+        trf!(
+            "Unidad de solo lectura. Para conectarla: {how}. Ctrl+C la cierra.",
+            "Read-only drive. To connect it: {how}. Ctrl+C closes it."
+        )
+    );
+    drive.serve(&listener, &source)?;
+    Ok(0)
 }
 
 fn run(

@@ -538,7 +538,7 @@ impl App {
         }
         let mut chosen = None;
         egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - 48.0)
+            .max_height(ui.available_height() - 96.0)
             .show(ui, |ui| {
                 for (path, label) in &self.sources {
                     if theme::drive(ui, label) {
@@ -552,7 +552,7 @@ impl App {
                     ));
                 }
             });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.task != Task::Wipe
                 && ui
                     .button(tr!("Abrir imagen de disco…", "Open disk image…"))
@@ -709,7 +709,7 @@ impl App {
             .color(SOFT),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add(theme::primary(tr!("Buscar", "Search"))).clicked() {
                 self.start(ui.ctx());
             }
@@ -970,7 +970,7 @@ impl App {
                     ui.colored_label(AMBER, format!("⚠ {warning}"));
                 }
                 // En su propia fila: a la derecha del texto lo tapaban.
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let encrypted = self
                         .source
                         .as_ref()

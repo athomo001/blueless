@@ -35,6 +35,8 @@ jobs:
         if: success() || failure()
       - run: python3 pruebas/sistemas_linux.py
         if: success() || failure()
+      - run: python3 pruebas/disco_danado.py
+        if: success() || failure()
 
   # .deb, .rpm y .AppImage. Se compila en la versión más vieja disponible para que
   # arranquen también en distribuciones que no estén al día.

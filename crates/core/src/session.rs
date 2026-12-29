@@ -959,6 +959,8 @@ impl Run<'_> {
             )?;
         }
         drop(file);
+        let (mut json, _) = create_new(&dest.join("blueless-reporte.json"))?;
+        json.write_all(to_json(&self.rows).as_bytes())?;
         let (mut page, _) = create_new(&dest.join("blueless-reporte.html"))?;
         page.write_all(html_report(source, &self.rows, self.failed).as_bytes())?;
         // FO-05: también las recuperaciones quedan en un registro encadenado.
@@ -976,6 +978,23 @@ impl Run<'_> {
         )?;
         Ok(())
     }
+}
+
+/// Los hallazgos en JSON, sin lo que solo sirve para volver a leerlos.
+pub fn to_json(items: &[Item]) -> String {
+    let rows: Vec<_> = items
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "path": i.path,
+                "bytes": i.size,
+                "state": crate::lang::state_english(i.state),
+                "note": i.note,
+                "sha256": i.sha256,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
 }
 
 /// FO-09: informe legible. Los nombres vienen del disco: se escapan.
@@ -1754,6 +1773,7 @@ mod tests {
         assert_eq!((failed, names), (0, vec![("_.ZIP".into(), "comprobado")]));
         assert_eq!(fs::read(out.join("_.ZIP")).unwrap(), doc);
         assert!(out.join("blueless-reporte.csv").exists());
+        assert!(out.join("blueless-reporte.json").exists());
 
         // La sesión guardada recupera lo mismo, con su fecha, sin escanear otra vez.
         let mut items = Vec::new();

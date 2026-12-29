@@ -676,9 +676,11 @@ pub fn scan(
     let mut done_folders = HashSet::new();
     for (tid, ino, inode) in candidates {
         if inode.folder() {
-            if done_folders.insert(ino)
+            // Borrada, su inodo de ahora no tiene bloques: hay que llegar a la copia antigua.
+            if !done_folders.contains(&ino)
                 && let Some(map) = r.map(&inode)
             {
+                done_folders.insert(ino);
                 folders.push((ino, map));
             }
             continue;

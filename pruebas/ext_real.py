@@ -76,8 +76,8 @@ def main():
             if falsos:
                 fallos.append(f"{tipo}: contenido malo entregado como bueno")
             # ext2 no tiene journal: el kernel borra el mapa y no queda de dónde sacarlo.
-            if tipo != "ext2" and not iguales:
-                fallos.append(f"{tipo}: no recuperó ningún archivo")
+            if tipo != "ext2" and len(iguales) != len(archivos):
+                fallos.append(f"{tipo}: faltan archivos o su ruta")
     print("\n".join(fallos) or "bien")
     sys.exit(1 if fallos else 0)
 

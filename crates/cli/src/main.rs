@@ -95,17 +95,7 @@ fn main() -> ExitCode {
         .iter()
         .any(|a| a.to_string_lossy().starts_with("luks:"))
     {
-        eprintln!(
-            "{}",
-            tr!(
-                "Contraseña (se verá al escribirla):",
-                "Passphrase (it will show as you type):"
-            )
-        );
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line).is_ok() {
-            luks::set_passphrase(line.trim_end_matches(['\r', '\n']));
-        }
+        ask_passphrase();
     }
     let path = |i: usize| Path::new(&args[i]);
     let result = match args
@@ -273,6 +263,20 @@ fn line(f: &Item) {
     }
 }
 
+fn ask_passphrase() {
+    eprintln!(
+        "{}",
+        tr!(
+            "Contraseña (se verá al escribirla):",
+            "Passphrase (it will show as you type):"
+        )
+    );
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_ok() {
+        luks::set_passphrase(line.trim_end_matches(['\r', '\n']));
+    }
+}
+
 /// El origen de la sesión y lo que en ella contiene `text` en su ruta.
 fn session_items(file: &Path, text: &str) -> io::Result<(std::path::PathBuf, Vec<Item>)> {
     let (source, mut items) = session::load_session(file)?;
@@ -291,6 +295,9 @@ fn show_session(file: &Path, text: &str) -> io::Result<usize> {
 
 fn restore(file: &Path, dest: &Path, text: &str) -> io::Result<usize> {
     let (source, items) = session_items(file, text)?;
+    if source.to_string_lossy().starts_with("luks:") {
+        ask_passphrase();
+    }
     session::restore(&source, &items, dest, &mut |event| match event {
         Event::File(f) => line(&f),
         Event::Warning(text) => eprintln!("{}: {text}", tr!("AVISO", "WARNING")),

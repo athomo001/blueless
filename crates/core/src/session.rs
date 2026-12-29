@@ -119,11 +119,24 @@ fn safe_name(name: &str) -> String {
             }
         })
         .collect();
-    s.truncate(s.floor_char_boundary(200));
+    if s.len() > 200 {
+        // Se recorta el nombre, no la extensión: sin ella el archivo no se abre.
+        let ext = s
+            .rfind('.')
+            .filter(|&at| s.len() - at <= 16)
+            .map_or(String::new(), |at| s.split_off(at));
+        s.truncate(s.floor_char_boundary(200 - ext.len()));
+        s.push_str(&ext);
+    }
     let s = s.trim_end_matches(['.', ' ']);
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"));
-    if s.is_empty() || numbered || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) {
+    // Windows reserva estos nombres aunque lleven extensión o espacios antes de ella.
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let numbered = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str());
+    if s.is_empty() || numbered || device {
         format!("_{s}")
     } else {
         s.into()
@@ -1190,6 +1203,20 @@ pub fn make_image(
     let map = beside(dest, ".map");
     let map = map.as_path();
     let resume = !used_only && dest.exists() && map.exists();
+    // Mejor saberlo ahora que tras horas de copia. Los otros modos ocupan menos (dispersos).
+    let folder = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !resume
+        && mode == CopyMode::Full
+        && let Some(free) = free_space(folder).filter(|&free| free < total)
+    {
+        return Err(io::Error::other(trf!(
+            "no cabe: la imagen ocupa {total} bytes y quedan {free} libres",
+            "it does not fit: the image takes {total} bytes and {free} are free"
+        )));
+    }
     let log = beside(dest, ".audit.log");
     let mut out = OpenOptions::new()
         .write(true)
@@ -1667,6 +1694,16 @@ pub(crate) fn member(d: &[u8], wanted: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_names_keep_their_extension_and_avoid_devices() {
+        let long = safe_name(&format!("{}.jpg", "a".repeat(300)));
+        assert!(long.len() == 200 && long.ends_with(".jpg"));
+        for name in ["CON .txt", "com¹", "conin$", "LPT1.log"] {
+            assert!(safe_name(name).starts_with('_'), "{name}");
+        }
+        assert_eq!(safe_name("compra.txt"), "compra.txt");
+    }
 
     #[test]
     fn a_disk_being_searched_cannot_be_taken_for_erasing() {

@@ -35,7 +35,25 @@ def archivos():
     }
 
 
-def escribir_y_borrar(trabajo, dispositivo, opciones=()):
+def registros_hfs(imagen, originales):
+    """Nombres cuyo registro de catálogo sigue entero en la imagen. Se mira sin usar
+    Blueless: sin registro no hay nada que recuperar, y con él, Blueless debe hallarlo."""
+    datos, enteros = Path(imagen).read_bytes(), []
+    for nombre, contenido in originales.items():
+        hoja = nombre.rsplit("/", 1)[-1]
+        marca = len(hoja).to_bytes(2, "big") + hoja.encode("utf-16-be") + b"\x00\x02"
+        en = datos.find(marca)
+        while en >= 0:
+            registro = datos[en + len(marca) - 2:][:248]
+            if (int.from_bytes(registro[88:96], "big") == len(contenido)
+                    and int.from_bytes(registro[108:112], "big")):
+                enteros.append(nombre)
+                break
+            en = datos.find(marca, en + 1)
+    return enteros
+
+
+def escribir_y_borrar(trabajo, dispositivo, opciones=(), antes=None):
     """Escribe, cierra, vuelve a abrir, borra y cierra."""
     montaje, origen = trabajo / "montaje", trabajo / "origen"
     montaje.mkdir(exist_ok=True)
@@ -46,6 +64,8 @@ def escribir_y_borrar(trabajo, dispositivo, opciones=()):
         sudo("mount", *opciones, dispositivo, montaje)
         try:
             if borrar:
+                if antes:
+                    antes(montaje)
                 sudo("rm", "-r", montaje / "carta.txt", montaje / "foto.bin", montaje / "fotos")
             else:
                 sudo("cp", "-r", f"{origen}/.", montaje)
@@ -103,7 +123,24 @@ def medir(trabajo, fuente, relleno):
 def sistema(trabajo, mkfs, megas, opciones=()):
     img = imagen(trabajo / "disco.img", megas)
     subprocess.run([*mkfs, img], check=True, capture_output=True)
-    escribir_y_borrar(trabajo, img, ("-o", ",".join(["loop", *opciones])))
+    montar = ("-o", ",".join(["loop", *opciones]))
+    if mkfs[0] != "mkfs.xfs":
+        escribir_y_borrar(trabajo, img, montar)
+        return img
+    # Diagnóstico: dónde estaba cada archivo y cómo queda su inodo al borrarlo.
+    inodos = []
+
+    def mirar(montaje):
+        for ruta in sorted(montaje.rglob("*")):
+            inodos.append(ruta.stat().st_ino)
+            print(ruta.relative_to(montaje), inodos[-1])
+            if ruta.is_file():
+                print(sudo("xfs_bmap", "-v", ruta))
+
+    escribir_y_borrar(trabajo, img, montar, mirar)
+    for inodo in inodos:
+        print(f"-- inodo {inodo}")
+        print(sudo("xfs_db", "-r", "-c", f"inode {inodo}", "-c", "type data", "-c", "print", img))
     return img
 
 
@@ -196,8 +233,12 @@ def main():
             except AssertionError as e:
                 iguales, con_ruta, falsos = 0, 0, []
                 print(e)
-            filas.append(f"| {nombre} | {iguales}/{total} | {con_ruta}/{total} | |")
-            if not iguales:
+            nota = ""
+            # El controlador de Linux no lleva diario en HFS+: puede no dejar ningún rastro.
+            if nombre == "HFS+" and not iguales and not registros_hfs(fuente, archivos()):
+                nota = "el sistema no dejó ningún registro entero"
+            filas.append(f"| {nombre} | {iguales}/{total} | {con_ruta}/{total} | {nota} |")
+            if not iguales and not nota:
                 fallos.append(f"{nombre}: no recuperó nada")
             if falsos:
                 fallos.append(f"{nombre}: contenido ajeno entregado como bueno {falsos}")

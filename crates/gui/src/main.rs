@@ -242,6 +242,10 @@ impl App {
             );
             return;
         }
+        // Una sesión guardada de un origen cifrado llega sin contraseña.
+        if !self.passphrase.is_empty() {
+            luks::set_passphrase(&std::mem::take(&mut self.passphrase));
+        }
         let items = self.results.selected();
         self.dest = Some(dest.clone());
         self.spawn(ctx, move |report| {
@@ -960,6 +964,18 @@ impl App {
                 }
                 // En su propia fila: a la derecha del texto lo tapaban.
                 ui.horizontal(|ui| {
+                    let encrypted = self
+                        .source
+                        .as_ref()
+                        .is_some_and(|(path, _)| path.to_string_lossy().starts_with("luks:"));
+                    if encrypted {
+                        // Solo hace falta si la sesión se abrió sin haber descifrado antes.
+                        let field = egui::TextEdit::singleline(&mut self.passphrase)
+                            .password(true)
+                            .desired_width(160.0)
+                            .hint_text(tr!("Contraseña del cifrado", "Encryption passphrase"));
+                        ui.add(field);
+                    }
                     let text = trf!(
                         "Recuperar {count} ({})",
                         "Recover {count} ({})",

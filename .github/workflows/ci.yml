@@ -84,17 +84,18 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo install cargo-fuzz --locked
-      - run: sudo apt-get update && sudo apt-get install -y dosfstools exfatprogs ntfs-3g
+      - run: sudo apt-get update && sudo apt-get install -y dosfstools exfatprogs ntfs-3g hfsprogs
       - name: Volúmenes pequeños de partida, para llegar dentro de los parsers
         run: |
           mkdir -p fuzz/corpus/origen
           cd fuzz/corpus/origen
-          truncate -s 1M fat exfat ext4
+          truncate -s 1M fat exfat ext4 hfs
           truncate -s 1050K ntfs   # NTFS reserva un sector: con 1 MiB justo no cabe
           mkfs.vfat fat
           mkfs.exfat -b 4k -c 4k exfat
           mkntfs -F -Q -s 512 -c 512 ntfs
           mkfs.ext4 -q -F ext4
+          mkfs.hfsplus hfs
       - run: cargo +nightly fuzz run origen -- -max_total_time=240 -max_len=1100000 -rss_limit_mb=4096
       - run: cargo +nightly fuzz run contenido -- -max_total_time=120
       - uses: actions/upload-artifact@v4
@@ -102,6 +103,16 @@ jobs:
         with:
           name: fallos-fuzzing
           path: fuzz/artifacts/
+
+  # Mide, no juzga: que falle no bloquea la publicación.
+  nist:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      BLUELESS_LANG: es
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 pruebas/nist.py
 
   macos:
     runs-on: macos-latest
